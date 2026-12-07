@@ -198,7 +198,7 @@ public struct DashboardView: View {
                     Text("Live Quotas")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    Text(state.isDemoMode ? "Demo Data" : "Local · Real-time")
+                    Text("Local · Real-time")
                         .font(AppTypography.monoCaption(10))
                         .foregroundStyle(.secondary)
                 }

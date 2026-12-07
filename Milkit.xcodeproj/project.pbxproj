@@ -17,7 +17,6 @@
 		5227FDF337EB3722F9BF1617 /* DesktopPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C3C3323779BE2608562C11D /* DesktopPanelController.swift */; };
 		58EA249F3060B13FB8413367 /* MilkitApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBCD517051E701EEEC867D65 /* MilkitApp.swift */; };
 		69A8F4A652E72212FFB9ED75 /* RollupStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3541AAE14F97BF8F27A3A91 /* RollupStore.swift */; };
-		6B359C702967DEDF8F80770F /* DemoDataGenerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D8AC5D9233B289E21D6557 /* DemoDataGenerator.swift */; };
 		6EF27392757C3D37878D5340 /* QuotaReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A839F0FA858500C4DE485FB /* QuotaReader.swift */; };
 		6FE22005C8913CD102534615 /* VelocityCurveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0BE6671FC4DB7F16A8BFC78 /* VelocityCurveView.swift */; };
 		784521E75D74514947FC6732 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DAE940712A68832EC8674C5 /* AppState.swift */; };
@@ -58,7 +57,6 @@
 		321FAE52E4902F92CF8393B5 /* UsageParsers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageParsers.swift; sourceTree = "<group>"; };
 		4DAE940712A68832EC8674C5 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		57027180F4D9CAB2BBC7999F /* morph_2d.caf */ = {isa = PBXFileReference; path = morph_2d.caf; sourceTree = "<group>"; };
-		68D8AC5D9233B289E21D6557 /* DemoDataGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoDataGenerator.swift; sourceTree = "<group>"; };
 		6C3C3323779BE2608562C11D /* DesktopPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPanelController.swift; sourceTree = "<group>"; };
 		75AAEE1CF6E686A301F28639 /* CoralTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoralTheme.swift; sourceTree = "<group>"; };
 		87AF25EDF432AAAB37DDF042 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
@@ -126,7 +124,6 @@
 			isa = PBXGroup;
 			children = (
 				1E5D5578BF536C12818A743A /* CodexJSONLParser.swift */,
-				68D8AC5D9233B289E21D6557 /* DemoDataGenerator.swift */,
 				097CF535EB51F84860CB841D /* PricingCatalog.swift */,
 				FD2995D1F3001B16EF37E16E /* ProtobufReader.swift */,
 				9A839F0FA858500C4DE485FB /* QuotaReader.swift */,
@@ -320,7 +317,6 @@
 				78A5CF79D87A18A179291331 /* Coral3DHeatmapView.swift in Sources */,
 				E2C2075FF4B237A02B6B2A7B /* CoralTheme.swift in Sources */,
 				D68B9DECE973CCD529025789 /* DashboardView.swift in Sources */,
-				6B359C702967DEDF8F80770F /* DemoDataGenerator.swift in Sources */,
 				5227FDF337EB3722F9BF1617 /* DesktopPanelController.swift in Sources */,
 				401133B89B44C810AF235F1A /* DesktopWidgetView.swift in Sources */,
 				58EA249F3060B13FB8413367 /* MilkitApp.swift in Sources */,

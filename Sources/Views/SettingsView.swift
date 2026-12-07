@@ -80,9 +80,6 @@ public struct SettingsView: View {
                 LabeledContent("Open Dashboard", value: "⌃⌥T (Global)")
                 LabeledContent("Tabs · 2D/3D · Refresh", value: "⌘1–3 · ⌘D · ⌘R")
 
-                Toggle("Demo Mode (Sample Data)", isOn: $state.isDemoMode)
-                    .help("Show anonymized sample activity across Claude Code, Codex CLI, and Antigravity (safe for screenshots & videos)")
-
                 HStack(spacing: 12) {
                     Button("Refresh Local Sources") {
                         SoundEngine.shared.play(.click)

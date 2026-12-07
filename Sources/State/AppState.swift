@@ -88,19 +88,6 @@ public final class AppState {
 
     // Live pulse trigger for subtle FSEvents feedback
     public var livePulseCount: Int = 0
-    public var isDemoMode: Bool = false {
-        didSet {
-            guard oldValue != isDemoMode else { return }
-            clearSelectedDay()
-            if isDemoMode {
-                applyDemoSnapshots()
-            } else {
-                startEngineIfNeeded()
-                reloadFilteredSnapshot()
-                refreshNow()
-            }
-        }
-    }
 
     // Callbacks wired by AppDelegate
     public var onOpenDashboard: (() -> Void)?
@@ -140,18 +127,6 @@ public final class AppState {
 
         SoundEngine.shared.isEnabled = self.soundEffectsEnabled
         SoundEngine.shared.volume = Float(self.soundVolume)
-
-        if CommandLine.arguments.contains("--demo") {
-            self.isDemoMode = true
-            self.applyDemoSnapshots()
-        }
-    }
-
-    private func applyDemoSnapshots() {
-        let dash = DemoDataGenerator.snapshot(providerFilter: providerFilter, rangeDays: timeRange.dayCount)
-        let wid = DemoDataGenerator.snapshot(providerFilter: .all, rangeDays: 30)
-        self.snapshot = dash
-        self.widgetSnapshot = wid
     }
 
     public var preferredColorScheme: ColorScheme? {
@@ -178,7 +153,7 @@ public final class AppState {
             Task { [weak self] in
                 await eng.start { [weak self] dashSnap, widSnap in
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isDemoMode else { return }
+                        guard let self else { return }
                         let hadBaseline = self.widgetSnapshot.today.totalTokens > 0
                         let didGrow = widSnap.today.totalTokens > self.widgetSnapshot.today.totalTokens
                         self.snapshot = dashSnap
@@ -217,11 +192,6 @@ public final class AppState {
     }
 
     public func selectDay(_ day: DayActivity) {
-        if isDemoMode {
-            detailTask?.cancel()
-            selectedDayDetail = DemoDataGenerator.dayBreakdown(for: day)
-            return
-        }
         guard let engine else { return }
         detailTask?.cancel()
         detailTask = Task { [weak self] in
@@ -237,29 +207,17 @@ public final class AppState {
     }
 
     public func refreshNow() {
-        if isDemoMode {
-            applyDemoSnapshots()
-            return
-        }
         guard let engine else { return }
         Task { await engine.refreshNow() }
     }
 
     public func rebuildIndex() {
-        if isDemoMode {
-            applyDemoSnapshots()
-            return
-        }
         guard let engine else { return }
         clearSelectedDay()
         Task { await engine.rebuildIndex() }
     }
 
     private func reloadFilteredSnapshot() {
-        if isDemoMode {
-            applyDemoSnapshots()
-            return
-        }
         guard let engine else { return }
         let prov = providerFilter
         let days = timeRange.dayCount

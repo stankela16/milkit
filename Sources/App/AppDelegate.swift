@@ -13,7 +13,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var panelController: DesktopPanelController?
     private var statusItem: NSStatusItem?
     private var floatMenuItem: NSMenuItem?
-    private var demoMenuItem: NSMenuItem?
     private var dashboardWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var hotKeyRef: EventHotKeyRef?
@@ -25,10 +24,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
 
-        // Start hidden from Dock while only the desktop widget is displayed (D6),
-        // except in --demo showcase mode where showing Milkit in the Dock & top-left menu bar is helpful.
-        let isDemoLaunch = ProcessInfo.processInfo.arguments.contains("--demo")
-        NSApp.setActivationPolicy(isDemoLaunch ? .regular : .accessory)
+        // Start hidden from Dock while only the desktop widget is displayed (D6)
+        NSApp.setActivationPolicy(.accessory)
 
         let controller = DesktopPanelController(state: state)
         self.panelController = controller
@@ -55,9 +52,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         controller.show()
         setupMenuBarItem()
-        if !state.isDemoMode {
-            state.startEngineIfNeeded()
-        }
+        state.startEngineIfNeeded()
         registerGlobalHotKey()
         observeNormalWindowLifecycle()
     }
@@ -92,12 +87,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(floatItem)
         self.floatMenuItem = floatItem
 
-        let demoItem = NSMenuItem(title: "Toggle Demo Mode", action: #selector(menuToggleDemoMode), keyEquivalent: "")
-        demoItem.target = self
-        demoItem.state = state.isDemoMode ? .on : .off
-        menu.addItem(demoItem)
-        self.demoMenuItem = demoItem
-
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
@@ -113,7 +102,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         floatMenuItem?.state = state.floatOnTop ? .on : .off
-        demoMenuItem?.state = state.isDemoMode ? .on : .off
     }
 
     @objc private func menuOpenDashboard() {
@@ -126,10 +114,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func menuToggleFloatOnTop() {
         state.floatOnTop.toggle()
-    }
-
-    @objc private func menuToggleDemoMode() {
-        state.isDemoMode.toggle()
     }
 
     @objc private func menuOpenSettings() {

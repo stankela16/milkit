@@ -40,7 +40,6 @@
   - **Sticky 3D Orbit & Focal-Point Zoom** (`65%–260%`): orbit freely with 2-finger trackpad slide or mouse drag, zoom with trackpad pinch, mouse wheel, or `⌘/⌥ + Scroll`, pan with `⇧ + Drag`, and reset with `↺ Reset` or double-click.
   - Floating hover callout pill above every tower and subtle modal-acoustic UI sound effects (toggleable in Settings).
 - **Analytics Dashboard (`⌃⌥T`)**: Overview velocity spline chart, Projects breakdown table, Models & Quotas table, provider filtering, and day-by-day drill-down.
-- **Demo Mode (`--demo`)**: Launch with `--demo` or toggle in Settings to preview realistic anonymized 36-week activity data for screenshots, videos, or testing without exposing personal project names.
 - **Zero-Lag & Privacy-First**: Read-only incremental SQLite & C-streamed JSONL ingestion (`~2 MB` peak parser RAM) driven by kernel `FSEvents`. Never sends data over the network and never writes into third-party tool databases.
 
 ## Supported Local AI Tools
@@ -81,9 +80,6 @@ xcodebuild build -project Milkit.xcodeproj -scheme Milkit -configuration Release
 
 # Launch
 open build/DerivedData/Build/Products/Release/Milkit.app
-
-# Or launch directly in Demo Mode (safe for screenshots & videos)
-open build/DerivedData/Build/Products/Release/Milkit.app --args --demo
 ```
 
 ## Keyboard Shortcuts
