@@ -53,7 +53,7 @@
 ## Download & Install
 
 - **Requires macOS 15.0 (Sequoia)** or later (macOS 26+ recommended for native Liquid Glass).
-- Download **`Milkit-1.0.0.dmg`** (~2.8 MB) from the [Latest Release](https://github.com/stankela16/milkit/releases/latest) and drag **Milkit** into **Applications**.
+- Download **`Milkit-1.0.1.dmg`** (~2.1 MB) from the [Latest Release](https://github.com/stankela16/milkit/releases/latest) and drag **Milkit** into **Applications**.
 
 > **First launch (ad-hoc signed open-source build):** Because this build is not Apple-notarized, macOS Gatekeeper may block the first launch. Run this once in Terminal:
 > ```bash
