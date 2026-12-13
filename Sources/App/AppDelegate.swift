@@ -12,7 +12,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public let state = AppState()
     private var panelController: DesktopPanelController?
     private var statusItem: NSStatusItem?
+    private var toggle3DMenuItem: NSMenuItem?
     private var floatMenuItem: NSMenuItem?
+    private var lockPositionMenuItem: NSMenuItem?
     private var dashboardWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var hotKeyRef: EventHotKeyRef?
@@ -72,20 +74,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         let menu = NSMenu()
         menu.delegate = self
+
         let openDash = NSMenuItem(title: "Open Analytics Dashboard", action: #selector(menuOpenDashboard), keyEquivalent: "t")
         openDash.keyEquivalentModifierMask = [.control, .option]
         openDash.target = self
         menu.addItem(openDash)
 
-        let toggle3D = NSMenuItem(title: "Toggle Widget 2D / 3D", action: #selector(menuToggleWidget3D), keyEquivalent: "")
+        let refreshItem = NSMenuItem(title: "Refresh Local Sources", action: #selector(menuRefreshSources), keyEquivalent: "r")
+        refreshItem.keyEquivalentModifierMask = [.command]
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+
+        let toggle3D = NSMenuItem(
+            title: state.widgetIs3D ? "Switch Widget to 2D" : "Switch Widget to 3D",
+            action: #selector(menuToggleWidget3D),
+            keyEquivalent: "d"
+        )
+        toggle3D.keyEquivalentModifierMask = [.command, .option]
         toggle3D.target = self
         menu.addItem(toggle3D)
+        self.toggle3DMenuItem = toggle3D
 
         let floatItem = NSMenuItem(title: "Float Widget on Top", action: #selector(menuToggleFloatOnTop), keyEquivalent: "")
         floatItem.target = self
         floatItem.state = state.floatOnTop ? .on : .off
         menu.addItem(floatItem)
         self.floatMenuItem = floatItem
+
+        let lockItem = NSMenuItem(title: "Lock Widget Position", action: #selector(menuToggleLockPosition), keyEquivalent: "")
+        lockItem.target = self
+        lockItem.state = state.widgetLockPosition ? .on : .off
+        menu.addItem(lockItem)
+        self.lockPositionMenuItem = lockItem
 
         menu.addItem(.separator())
 
@@ -101,19 +123,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        toggle3DMenuItem?.title = state.widgetIs3D ? "Switch Widget to 2D" : "Switch Widget to 3D"
         floatMenuItem?.state = state.floatOnTop ? .on : .off
+        lockPositionMenuItem?.state = state.widgetLockPosition ? .on : .off
     }
 
     @objc private func menuOpenDashboard() {
         summonDashboard()
     }
 
+    @objc private func menuRefreshSources() {
+        SoundEngine.shared.play(.click)
+        state.refreshNow()
+    }
+
     @objc private func menuToggleWidget3D() {
-        state.widgetIs3D.toggle()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+            state.widgetIs3D.toggle()
+        }
     }
 
     @objc private func menuToggleFloatOnTop() {
         state.floatOnTop.toggle()
+    }
+
+    @objc private func menuToggleLockPosition() {
+        state.widgetLockPosition.toggle()
     }
 
     @objc private func menuOpenSettings() {
@@ -186,11 +222,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let win = NSWindow(contentViewController: hosting)
             win.title = "Milkit Settings"
             win.styleMask = [.titled, .closable]
-            win.setContentSize(NSSize(width: 480, height: 660))
+            win.setContentSize(NSSize(width: 460, height: 540))
             win.isReleasedWhenClosed = false
             win.center()
-            win.setFrameUsingName("MilkitSettingsWindowV3")
-            win.setFrameAutosaveName("MilkitSettingsWindowV3")
+            win.setFrameUsingName("MilkitSettingsWindowV4")
+            win.setFrameAutosaveName("MilkitSettingsWindowV4")
             Self.applyWindowAppearance(state.appearanceOverride, to: win)
             self.settingsWindow = win
             win.makeKeyAndOrderFront(nil)

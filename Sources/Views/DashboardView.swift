@@ -2,14 +2,15 @@ import AppKit
 import SwiftUI
 
 /// Native macOS 27 Analytics Dashboard window with unified Liquid Glass toolbar
-/// (`Overview` | `Projects` | `Models & Quotas`), full 22–36w Coral 3D Heatmap,
-/// clickable Day Breakdown drawer, Coral Velocity Curve, sortable tables, and honest Live Quotas rail.
+/// (`Overview` | `Projects` | `Models` | `Insights`), full 22–36w Coral 3D Heatmap,
+/// clickable Day & Project Breakdown drawers, Coral Velocity Curve, sortable tables, and honest Live Quotas rail.
 public struct DashboardView: View {
     @Bindable var state: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showRebuildConfirm = false
+    @State private var projectSearch = ""
     @State private var projectSort: ProjectSortColumn = .cost
     @State private var projectSortAscending = false
     @State private var modelSort: ModelSortColumn = .cost
@@ -20,30 +21,44 @@ public struct DashboardView: View {
     }
 
     private enum ProjectSortColumn {
-        case name, tokens, cacheSaved, cost
+        case name, turns, cacheHit, tokens, cacheSaved, cost
     }
 
     private enum ModelSortColumn {
-        case name, input, output, cache, cost
+        case name, turns, input, output, cache, cacheHit, costPerMillion, cost
     }
 
     private var visibleRangeDays: [DayActivity] {
         Array(state.snapshot.dailySeries.suffix(state.timeRange.dayCount))
     }
 
-    /// Explicit future quota reset dates so `TimelineView(.explicit)` transitions expired quotas to Ready at 0% idle CPU.
+    /// Explicit future quota reset dates so `TimelineView(.explicit)` transitions expired quotas cleanly at 0% idle CPU.
     private var quotaWakeDates: [Date] {
         let now = Date()
-        return state.snapshot.quotas.compactMap { q in
-            guard let r = q.resetsAt, r > now else { return nil }
-            return r.addingTimeInterval(1)
-        }.sorted()
+        var dates: [Date] = []
+        dates.reserveCapacity(state.snapshot.quotas.count * 2)
+        for q in state.snapshot.quotas {
+            if let r = q.resetsAt, r > now {
+                dates.append(r.addingTimeInterval(1))
+            }
+            if let sr = q.secondaryResetsAt, sr > now {
+                dates.append(sr.addingTimeInterval(1))
+            }
+        }
+        return dates.sorted()
     }
 
-    private var sortedProjects: [ProjectStat] {
-        state.snapshot.projects.sorted { a, b in
+    private var filteredSortedProjects: [ProjectStat] {
+        let needle = projectSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = needle.isEmpty
+            ? state.snapshot.projects
+            : state.snapshot.projects.filter { $0.project.localizedCaseInsensitiveContains(needle) }
+
+        return base.sorted { a, b in
             let asc: Bool = switch projectSort {
             case .name: a.project.localizedCaseInsensitiveCompare(b.project) == .orderedAscending
+            case .turns: a.turns < b.turns
+            case .cacheHit: a.cacheHitRate < b.cacheHitRate
             case .tokens: a.totalTokens < b.totalTokens
             case .cacheSaved: a.cacheSavedUSD < b.cacheSavedUSD
             case .cost: a.costUSD < b.costUSD
@@ -54,11 +69,16 @@ public struct DashboardView: View {
 
     private var sortedModels: [ModelStat] {
         state.snapshot.models.sorted { a, b in
+            let cpmA = a.totalTokens > 0 ? (a.costUSD * 1_000_000.0 / Double(a.totalTokens)) : 0
+            let cpmB = b.totalTokens > 0 ? (b.costUSD * 1_000_000.0 / Double(b.totalTokens)) : 0
             let asc: Bool = switch modelSort {
             case .name: a.model.localizedCaseInsensitiveCompare(b.model) == .orderedAscending
+            case .turns: a.turns < b.turns
             case .input: a.inputTokens < b.inputTokens
             case .output: a.outputTokens < b.outputTokens
             case .cache: (a.cacheReadTokens + a.cacheCreateTokens) < (b.cacheReadTokens + b.cacheCreateTokens)
+            case .cacheHit: a.cacheHitRate < b.cacheHitRate
+            case .costPerMillion: cpmA < cpmB
             case .cost: a.costUSD < b.costUSD
             }
             return modelSortAscending ? asc : !asc
@@ -72,8 +92,10 @@ public struct DashboardView: View {
                 overviewContent
             case .projects:
                 projectsContent
-            case .modelsAndQuotas:
-                modelsAndQuotasContent
+            case .models:
+                modelsContent
+            case .insights:
+                InsightsView(state: state)
             }
         }
         .frame(minWidth: 900, minHeight: 620)
@@ -88,7 +110,7 @@ public struct DashboardView: View {
                 }
                 .pickerStyle(.segmented)
                 .fixedSize()
-                .help("Switch Dashboard section (⌘1 Overview · ⌘2 Projects · ⌘3 Models & Quotas)")
+                .help("Switch Dashboard section (⌘1 Overview · ⌘2 Projects · ⌘3 Models · ⌘4 Insights)")
                 .accessibilityLabel("Dashboard Section")
             }
 
@@ -172,10 +194,23 @@ public struct DashboardView: View {
                         days: visibleRangeDays,
                         selectedMetric: $state.velocityMetric
                     )
+
+                    HStack(alignment: .top, spacing: 16) {
+                        OverviewHourlyRhythmCard(
+                            hourlyRhythm: state.snapshot.analytics.hourlyRhythm,
+                            peakHour: state.snapshot.analytics.peakHour
+                        )
+                        OverviewEfficiencyBurnCard(
+                            analytics: state.snapshot.analytics,
+                            timeRangeLabel: state.timeRange.rawValue,
+                            longestStreakDays: state.snapshot.longestStreakDays
+                        )
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity)
 
-                // Right Rail (consistent 280pt across Overview and Models & Quotas)
+                // Right Rail (consistent 280pt across Overview and Models)
                 VStack(spacing: 16) {
                     liveQuotasRailCard
                     tokenMixCard
@@ -190,15 +225,47 @@ public struct DashboardView: View {
 
     // MARK: - Right Rail Cards
 
+    private func quotaHealthSortRank(_ health: QuotaHealth) -> Int {
+        switch health {
+        case .active: 0
+        case .ready: 1
+        case .stale: 2
+        case .inactive: 3
+        }
+    }
+
     private var liveQuotasRailCard: some View {
         TimelineView(.explicit(quotaWakeDates)) { timeline in
             let now = timeline.date
+            let quotas = state.snapshot.quotas
+            let healths = quotas.map { $0.health(at: now) }
+            let headerStatus: String = {
+                if healths.contains(where: { $0 == .active || $0 == .ready }) {
+                    return "Local · Live"
+                } else if !healths.isEmpty && healths.allSatisfy({ $0 == .stale || $0 == .inactive }) {
+                    return "Cached · Inactive"
+                } else {
+                    return "Local"
+                }
+            }()
+            let orderedQuotas = quotas
+                .enumerated()
+                .sorted { a, b in
+                    let rankA = quotaHealthSortRank(a.element.health(at: now))
+                    let rankB = quotaHealthSortRank(b.element.health(at: now))
+                    if rankA != rankB { return rankA < rankB }
+                    return a.offset < b.offset
+                }
+                .map(\.element)
+            let liveGroup = orderedQuotas.filter { $0.health(at: now) != .inactive }
+            let inactiveGroup = orderedQuotas.filter { $0.health(at: now) == .inactive }
+
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Live Quotas")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    Text("Local · Real-time")
+                    Text(headerStatus)
                         .font(AppTypography.monoCaption(10))
                         .foregroundStyle(.secondary)
                 }
@@ -207,13 +274,21 @@ public struct DashboardView: View {
                     Text("Index error: \(err)")
                         .font(.system(size: 11))
                         .foregroundStyle(CoralPalette.primaryAccent(for: colorScheme))
-                } else if state.snapshot.quotas.isEmpty {
-                    Text("No local quota caches detected yet. Start a Claude Code or Codex CLI session to populate quotas.")
+                } else if orderedQuotas.isEmpty {
+                    Text("No local quota caches detected yet. Start an Antigravity, Claude Code, or Codex CLI session to populate quotas.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 } else {
                     VStack(spacing: 12) {
-                        ForEach(state.snapshot.quotas) { q in
+                        ForEach(liveGroup) { q in
+                            quotaRow(q, at: now)
+                        }
+
+                        if !liveGroup.isEmpty && !inactiveGroup.isEmpty {
+                            Divider()
+                        }
+
+                        ForEach(inactiveGroup) { q in
                             quotaRow(q, at: now)
                         }
                     }
@@ -229,22 +304,28 @@ public struct DashboardView: View {
         case .codex: CoralPalette.codexAccent(for: colorScheme)
         case .antigravity: CoralPalette.agyAccent(for: colorScheme)
         }
-        let expired = q.isExpired(at: now)
+        let health = q.health(at: now)
         let usedFraction = q.effectiveUsedFraction(at: now)
         let usedPct = q.effectiveUsedPercent(at: now)
         let stale = q.staleLabel(at: now)
-        let isStale = q.isStale(at: now)
+        let effectiveReset = q.effectiveResetsAt(at: now)
+        let isInactive = health == .inactive
+        let isStale = health == .stale
+        let isReady = health == .ready
 
         let segments = 20
-        let lit = Int((usedFraction * Double(segments)).rounded())
+        let lit = isInactive ? 0 : Int((usedFraction * Double(segments)).rounded())
 
         let tooltipText: String = {
+            if isInactive {
+                return "Cached quota is outdated — start a session to refresh"
+            }
             var parts = ["\(q.label) (\(q.provider.displayName))"]
-            if expired {
+            if isReady {
                 parts.append("Window reset — ready at 0%")
             } else {
                 parts.append("\(usedPct)% used")
-                if let reset = q.resetsAt {
+                if let reset = effectiveReset, reset > now {
                     parts.append("Resets \(reset.formatted(.dateTime.month(.abbreviated).day().hour().minute()))")
                 }
             }
@@ -254,17 +335,41 @@ public struct DashboardView: View {
             return parts.joined(separator: " · ")
         }()
 
+        let dotColor: Color = {
+            if isInactive { return Color.secondary.opacity(0.45) }
+            if isStale { return accent.opacity(0.60) }
+            return accent
+        }()
+
+        let a11yValue: String = {
+            switch health {
+            case .inactive:
+                return "Inactive\(stale.map { ", last seen \($0)" } ?? "")"
+            case .ready:
+                return "Ready, 0 percent used"
+            case .stale:
+                return "\(usedPct) percent used\(stale.map { ", cached \($0)" } ?? "")"
+            case .active:
+                return "\(usedPct) percent used"
+            }
+        }()
+
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(accent)
-                        .frame(width: 7, height: 7)
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
                     Text(q.label)
                         .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isInactive ? .secondary : .primary)
                 }
                 Spacer()
-                if expired {
+                if isInactive {
+                    Text("Inactive")
+                        .font(AppTypography.monoCaption(11))
+                        .foregroundStyle(.secondary)
+                } else if isReady {
                     Text("Ready (0%)")
                         .font(AppTypography.monoCaption(11))
                         .foregroundStyle(CoralPalette.cacheAccent(for: colorScheme))
@@ -276,27 +381,37 @@ public struct DashboardView: View {
                 }
             }
 
-            // Segmented hardware LED bar (20 ticks — no unnecessary GeometryReader)
+            // Segmented hardware LED bar (20 ticks — muted flat bar when inactive)
             HStack(spacing: 2) {
                 ForEach(0..<segments, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(i < lit ? accent.opacity(isStale ? 0.50 : 0.95) : Color.primary.opacity(0.11))
+                        .fill(
+                            !isInactive && i < lit
+                                ? accent.opacity(isStale ? 0.50 : 0.95)
+                                : Color.primary.opacity(0.11)
+                        )
                         .frame(maxWidth: .infinity)
                 }
             }
             .frame(height: 8)
+            .opacity(isInactive ? 0.35 : 1.0)
 
             HStack(spacing: 8) {
                 Text(q.sublabel)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                    .opacity(isInactive ? 0.8 : 1.0)
                     .lineLimit(1)
                 Spacer()
-                if let stale {
+                if isInactive {
+                    Text(stale.map { "Last seen \($0)" } ?? "Outdated")
+                        .font(AppTypography.monoCaption(10))
+                        .foregroundStyle(.secondary)
+                } else if let stale, isStale {
                     Text(stale)
                         .font(AppTypography.monoCaption(10))
                         .foregroundStyle(.secondary)
-                } else if let reset = q.resetsAt, !expired {
+                } else if let reset = effectiveReset, !isReady, reset > now {
                     HStack(spacing: 4) {
                         Text("Resets")
                         Text(reset, style: .relative)
@@ -309,7 +424,7 @@ public struct DashboardView: View {
         .help(tooltipText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(q.label)
-        .accessibilityValue(expired ? "Ready, 0 percent used" : "\(usedPct) percent used\(stale.map { ", cached \($0)" } ?? "")")
+        .accessibilityValue(a11yValue)
     }
 
     private var tokenMixCard: some View {
@@ -384,6 +499,7 @@ public struct DashboardView: View {
                     ForEach(state.snapshot.projects.prefix(4)) { proj in
                         CompactProjectRow(proj: proj) {
                             state.selectedTab = .projects
+                            state.selectProject(proj.project)
                         }
                     }
                 }
@@ -392,62 +508,210 @@ public struct DashboardView: View {
         .dashboardCard(padding: 16)
     }
 
-    // MARK: - Tab 2: Projects (Sortable, hoverable flat single-container table)
+    // MARK: - Tab 2: Projects (KPI strip + Detail Drawer + Searchable, sortable flat table)
 
     private var projectsContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline) {
+        let allProjects = state.snapshot.projects
+        let displayedProjects = filteredSortedProjects
+        let trackedCount = allProjects.filter { $0.project.caseInsensitiveCompare("general") != .orderedSame }.count
+        let totalCost = allProjects.reduce(0.0) { $0 + $1.costUSD }
+        let topProject = allProjects.max(by: { $0.costUSD < $1.costUSD })
+        let topShare = (totalCost > 0.0001 && topProject != nil) ? ((topProject?.costUSD ?? 0) / totalCost) : 0
+        let avgCost = allProjects.isEmpty ? 0 : (totalCost / Double(allProjects.count))
+        let generalCost = allProjects.first(where: { $0.project.caseInsensitiveCompare("general") == .orderedSame })?.costUSD ?? 0
+        let unattributedShare = totalCost > 0.0001 ? (generalCost / totalCost) : 0
+        let unattributedPct = AnalyticsFormat.percentInt(unattributedShare)
+        let unattributedColor: Color = {
+            if totalCost <= 0.0001 { return .secondary }
+            return unattributedShare < 0.10 ? CoralPalette.cacheAccent(for: colorScheme) : Color.orange
+        }()
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center, spacing: 12) {
                     Text("Projects · \(state.timeRange.rawValue)")
                         .font(.system(size: 18, weight: .semibold))
                     Spacer()
-                    Text("\(state.snapshot.projects.count) active projects")
+                    Text("\(displayedProjects.count) of \(allProjects.count) projects")
                         .font(AppTypography.monoCaption(11))
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                // 4-Card KPI Strip
+                HStack(alignment: .top, spacing: 16) {
+                    projectKPICard(
+                        title: "TRACKED PROJECTS",
+                        value: "\(trackedCount)",
+                        numericValue: Double(trackedCount),
+                        subtitle: "\(allProjects.count) active in \(state.timeRange.rawValue)",
+                        valueColor: .primary,
+                        helpText: "Named projects with recorded activity (excluding unattributed general sessions)"
+                    )
+
+                    projectKPICard(
+                        title: "TOP PROJECT SHARE",
+                        value: topProject != nil ? "\(AnalyticsFormat.percentInt(topShare))%" : "—",
+                        numericValue: topShare * 100.0,
+                        subtitle: topProject?.project ?? "No activity",
+                        valueColor: CoralPalette.primaryAccent(for: colorScheme),
+                        helpText: "Share of range spend concentrated in your highest-usage project"
+                    )
+
+                    projectKPICard(
+                        title: "AVG / PROJECT",
+                        value: NumberFormatting.compactUSD(avgCost),
+                        numericValue: avgCost,
+                        subtitle: "\(NumberFormatting.compactUSD(totalCost)) range total",
+                        valueColor: .primary,
+                        helpText: "Mean API equivalent spend across active projects"
+                    )
+
+                    projectKPICard(
+                        title: "UNATTRIBUTED",
+                        value: "\(unattributedPct)%",
+                        numericValue: Double(unattributedPct),
+                        subtitle: generalCost > 0.0001 ? "\(NumberFormatting.compactUSD(generalCost)) general" : "All spend attributed",
+                        valueColor: unattributedColor,
+                        helpText: "Percentage of spend mapped to general (green when under 10%)"
+                    )
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                // Dismissible Project Detail Drawer
+                if let selectedName = state.selectedProject {
+                    ProjectDetailDrawerView(
+                        projectName: selectedName,
+                        detail: state.selectedProjectDetail,
+                        isLoading: state.isLoadingProjectDetail,
+                        timeRangeLabel: state.timeRange.rawValue
+                    ) {
+                        state.clearSelectedProject()
+                    }
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .move(edge: .top))
+                    )
                 }
 
                 VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        sortableHeader("Project", active: projectSort == .name, ascending: projectSortAscending, alignment: .leading) {
-                            toggleProjectSort(.name)
+                    // Inline table search bar + column headers
+                    HStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("Filter projects…", text: $projectSearch)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12))
+                                .accessibilityLabel("Filter projects")
+                            if !projectSearch.isEmpty {
+                                Button {
+                                    projectSearch = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Clear project filter")
+                                .accessibilityLabel("Clear project filter")
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .frame(width: 240)
+                        .background(
+                            Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.90),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                        )
+                        .help("Filter projects by name")
 
-                        Text("Split (Claude / Codex / AGY)")
-                            .font(AppTypography.monoCaption(10.5))
+                        Spacer()
+
+                        Text("Click any row to inspect daily trend & models")
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                            .frame(width: 148, alignment: .leading)
-
-                        sortableHeader("Tokens", active: projectSort == .tokens, ascending: projectSortAscending, alignment: .trailing) {
-                            toggleProjectSort(.tokens)
-                        }
-                        .frame(width: 96, alignment: .trailing)
-
-                        sortableHeader("Cache Saved", active: projectSort == .cacheSaved, ascending: projectSortAscending, alignment: .trailing) {
-                            toggleProjectSort(.cacheSaved)
-                        }
-                        .frame(width: 96, alignment: .trailing)
-
-                        sortableHeader("API Eq.", active: projectSort == .cost, ascending: projectSortAscending, alignment: .trailing) {
-                            toggleProjectSort(.cost)
-                        }
-                        .frame(width: 96, alignment: .trailing)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
 
                     Divider()
 
-                    if sortedProjects.isEmpty {
-                        Text("No project activity found for this period and filter.")
+                    HStack(spacing: 8) {
+                        sortableHeader("Project", active: projectSort == .name, ascending: projectSortAscending, alignment: .leading) {
+                            toggleProjectSort(.name)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text("14D")
+                            .font(AppTypography.monoCaption(10.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 68, alignment: .leading)
+
+                        Text("Split")
+                            .font(AppTypography.monoCaption(10.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 112, alignment: .leading)
+                            .help("Provider spend split: Claude / Codex / Antigravity")
+
+                        sortableHeader("Turns", active: projectSort == .turns, ascending: projectSortAscending, alignment: .trailing) {
+                            toggleProjectSort(.turns)
+                        }
+                        .frame(width: 56, alignment: .trailing)
+
+                        sortableHeader("Cache %", active: projectSort == .cacheHit, ascending: projectSortAscending, alignment: .trailing) {
+                            toggleProjectSort(.cacheHit)
+                        }
+                        .frame(width: 60, alignment: .trailing)
+
+                        sortableHeader("Tokens", active: projectSort == .tokens, ascending: projectSortAscending, alignment: .trailing) {
+                            toggleProjectSort(.tokens)
+                        }
+                        .frame(width: 72, alignment: .trailing)
+
+                        sortableHeader("Cache Saved", active: projectSort == .cacheSaved, ascending: projectSortAscending, alignment: .trailing) {
+                            toggleProjectSort(.cacheSaved)
+                        }
+                        .frame(width: 80, alignment: .trailing)
+
+                        sortableHeader("API Eq.", active: projectSort == .cost, ascending: projectSortAscending, alignment: .trailing) {
+                            toggleProjectSort(.cost)
+                        }
+                        .frame(width: 76, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider()
+
+                    if displayedProjects.isEmpty {
+                        Text(projectSearch.isEmpty
+                             ? "No project activity found for this period and filter."
+                             : "No projects match “\(projectSearch)”.")
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(24)
                     } else {
-                        ForEach(Array(sortedProjects.enumerated()), id: \.element.id) { idx, proj in
+                        ForEach(Array(displayedProjects.enumerated()), id: \.element.id) { idx, proj in
                             if idx > 0 { Divider().padding(.leading, 16) }
-                            ProjectTableRow(proj: proj)
+                            ProjectTableRow(
+                                proj: proj,
+                                isSelected: state.selectedProject == proj.project
+                            ) {
+                                SoundEngine.shared.play(.click)
+                                if state.selectedProject == proj.project {
+                                    state.clearSelectedProject()
+                                } else {
+                                    state.selectProject(proj.project)
+                                }
+                            }
                         }
                     }
                 }
@@ -455,11 +719,46 @@ public struct DashboardView: View {
             }
             .padding(16)
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : .snappy(duration: 0.28), value: state.selectedProject)
     }
 
-    // MARK: - Tab 3: Models & Quotas
+    private func projectKPICard(
+        title: String,
+        value: String,
+        numericValue: Double,
+        subtitle: String,
+        valueColor: Color,
+        helpText: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(AppTypography.monoCaption(10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(AppTypography.metricNumber(20))
+                .foregroundStyle(valueColor)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .contentTransition(.numericText(value: numericValue))
+                .animation(reduceMotion ? .none : .snappy(duration: 0.25), value: numericValue)
+            Text(subtitle)
+                .font(AppTypography.monoCaption(10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dashboardCard(padding: 16)
+        .help(helpText)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(value), \(subtitle)")
+    }
 
-    private var modelsAndQuotasContent: some View {
+    // MARK: - Tab 3: Models
+
+    private var modelsContent: some View {
         ScrollView {
             HStack(alignment: .top, spacing: 16) {
                 // Models breakdown flat sortable table
@@ -480,25 +779,42 @@ public struct DashboardView: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
+                            sortableHeader("Turns", active: modelSort == .turns, ascending: modelSortAscending, alignment: .trailing) {
+                                toggleModelSort(.turns)
+                            }
+                            .frame(width: 44, alignment: .trailing)
+
                             sortableHeader("Input", active: modelSort == .input, ascending: modelSortAscending, alignment: .trailing) {
                                 toggleModelSort(.input)
                             }
-                            .frame(width: 72, alignment: .trailing)
+                            .frame(width: 50, alignment: .trailing)
 
                             sortableHeader("Output", active: modelSort == .output, ascending: modelSortAscending, alignment: .trailing) {
                                 toggleModelSort(.output)
                             }
-                            .frame(width: 72, alignment: .trailing)
+                            .frame(width: 50, alignment: .trailing)
 
                             sortableHeader("Cache", active: modelSort == .cache, ascending: modelSortAscending, alignment: .trailing) {
                                 toggleModelSort(.cache)
                             }
-                            .frame(width: 72, alignment: .trailing)
+                            .frame(width: 50, alignment: .trailing)
+
+                            sortableHeader("Hit", active: modelSort == .cacheHit, ascending: modelSortAscending, alignment: .trailing) {
+                                toggleModelSort(.cacheHit)
+                            }
+                            .frame(width: 40, alignment: .trailing)
+                            .help("Prompt cache hit rate")
+
+                            sortableHeader("$/1M", active: modelSort == .costPerMillion, ascending: modelSortAscending, alignment: .trailing) {
+                                toggleModelSort(.costPerMillion)
+                            }
+                            .frame(width: 50, alignment: .trailing)
+                            .help("Effective blended API cost per 1M total tokens")
 
                             sortableHeader("API Eq.", active: modelSort == .cost, ascending: modelSortAscending, alignment: .trailing) {
                                 toggleModelSort(.cost)
                             }
-                            .frame(width: 80, alignment: .trailing)
+                            .frame(width: 60, alignment: .trailing)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
@@ -535,6 +851,16 @@ public struct DashboardView: View {
 
     private var engineDiagnosticsCard: some View {
         let ing = state.snapshot.ingestion
+        let modeText: String = {
+            if ing.isBackfilling {
+                return "Indexing…"
+            } else if state.engineInitError != nil {
+                return "Error"
+            } else {
+                return "FSEvents · 0% idle"
+            }
+        }()
+
         return VStack(alignment: .leading, spacing: 12) {
             Text("Local Ingestion Engine")
                 .font(.system(size: 13, weight: .semibold))
@@ -546,7 +872,7 @@ public struct DashboardView: View {
                 if let ms = ing.lastDeltaMs {
                     diagRow("Last scan latency", value: String(format: "%.1f ms", ms))
                 }
-                diagRow("Mode", value: "FSEvents · 0% idle")
+                diagRow("Mode", value: modeText)
             }
 
             Divider()
@@ -597,6 +923,8 @@ public struct DashboardView: View {
                 }
                 Text(title)
                     .font(AppTypography.monoCaption(10.5))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 if alignment == .leading && active {
                     Image(systemName: ascending ? "chevron.up" : "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
@@ -735,9 +1063,12 @@ private struct HeroHeatmapCardView: View {
                     if !parts.subCents.isEmpty {
                         Text(parts.subCents)
                             .font(AppTypography.monoCaption(14))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .contentTransition(.numericText(value: rangeCost))
+                            .animation(reduceMotion ? .none : .snappy(duration: 0.28), value: rangeCost)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -961,6 +1292,345 @@ private struct DayBreakdownDrawerView: View {
     }
 }
 
+// MARK: - Overview 2-Up Analytics Row (Isolated Hover State per Card)
+
+private struct OverviewHourlyRhythmCard: View {
+    let hourlyRhythm: [HourlyBucket]
+    let peakHour: Int?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredHour: Int?
+    @State private var chartWidth: CGFloat = 0
+
+    var body: some View {
+        let accent = CoralPalette.primaryAccent(for: colorScheme)
+        let peakColor = CoralPalette.brightPeak(for: colorScheme)
+        let isDark = colorScheme == .dark
+        let maxCost = hourlyRhythm.map(\.costUSD).max() ?? 0
+        let maxTurns = hourlyRhythm.map(\.turns).max() ?? 0
+        let hasData = maxCost > 0.0001 || maxTurns > 0
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Coding Rhythm")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 4)
+                Text(peakHour.map { "Peak \(AnalyticsFormat.hourLabel($0))" } ?? "—")
+                    .font(AppTypography.monoCaption(10))
+                    .foregroundStyle(peakHour != nil ? accent : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        peakHour != nil ? accent.opacity(0.11) : Color.primary.opacity(0.06),
+                        in: Capsule()
+                    )
+                    .lineLimit(1)
+            }
+
+            // Live inline hover callout
+            HStack(spacing: 8) {
+                if let h = hoveredHour, hourlyRhythm.indices.contains(h) {
+                    let b = hourlyRhythm[h]
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 6, height: 6)
+                    Text("\(AnalyticsFormat.hourLabel(h)) · \(NumberFormatting.compactUSD(b.costUSD)) · \(AnalyticsFormat.compactInt(b.turns)) turns")
+                        .font(AppTypography.monoCaption(10.5))
+                        .foregroundStyle(accent)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                } else {
+                    Text(hasData ? "24h spend cadence · Hover bars to inspect" : "No hourly coding activity in range")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: 16)
+
+            Canvas { context, size in
+                let axisH: CGFloat = 16
+                let topPad: CGFloat = 4
+                let plotH = max(16, size.height - axisH - topPad)
+                let gap: CGFloat = 2
+                let barW = max(2, (size.width - gap * 23) / 24.0)
+
+                for h in 0..<24 {
+                    let bucket = h < hourlyRhythm.count ? hourlyRhythm[h] : HourlyBucket(hour: h)
+                    let norm: CGFloat = {
+                        if maxCost > 0.0001 { return CGFloat(bucket.costUSD / maxCost) }
+                        if maxTurns > 0 { return CGFloat(Double(bucket.turns) / Double(maxTurns)) }
+                        return 0
+                    }()
+                    let active = bucket.costUSD > 0.0001 || bucket.turns > 0
+                    let barH = active ? max(3, plotH * norm) : 2
+                    let x = CGFloat(h) * (barW + gap)
+                    let y = topPad + (plotH - barH)
+                    let rect = CGRect(x: x, y: y, width: barW, height: barH)
+                    let path = Path(roundedRect: rect, cornerRadius: min(2.5, barW * 0.4))
+
+                    let isHovered = hoveredHour == h
+                    let isPeak = peakHour == h
+                    let fill: Color = {
+                        if !active {
+                            return isHovered ? accent.opacity(0.35) : Color.primary.opacity(0.09)
+                        }
+                        if isHovered {
+                            return isDark ? peakColor : accent
+                        }
+                        if hoveredHour != nil {
+                            return accent.opacity(0.38)
+                        }
+                        return isPeak ? accent : accent.opacity(0.72)
+                    }()
+
+                    context.fill(path, with: .color(fill))
+                }
+
+                for h in [0, 6, 12, 18, 23] {
+                    let xCenter = CGFloat(h) * (barW + gap) + barW / 2.0
+                    let clampedX = min(max(xCenter, 10), size.width - 10)
+                    let label = h < 10 ? "0\(h)" : "\(h)"
+                    context.draw(
+                        Text(label)
+                            .font(AppTypography.monoCaption(9.5))
+                            .foregroundStyle(hoveredHour == h ? Color.primary : Color.secondary),
+                        at: CGPoint(x: clampedX, y: size.height - 6),
+                        anchor: .center
+                    )
+                }
+            }
+            .frame(height: 96)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { chartWidth = proxy.size.width }
+                        .onChange(of: proxy.size.width) { _, w in chartWidth = w }
+                }
+            )
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    guard chartWidth > 0 else { return }
+                    let norm = max(0, min(0.9999, loc.x / chartWidth))
+                    hoveredHour = max(0, min(23, Int(norm * 24.0)))
+                case .ended:
+                    hoveredHour = nil
+                }
+            }
+            .onDisappear { hoveredHour = nil }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dashboardCard(padding: 16)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Coding rhythm 24-hour distribution")
+        .accessibilityValue(peakHour.map { "Peak hour \(AnalyticsFormat.hourLabel($0))" } ?? "No hourly activity")
+    }
+}
+
+private struct OverviewEfficiencyBurnCard: View {
+    let analytics: AnalyticsSummary
+    let timeRangeLabel: String
+    let longestStreakDays: Int
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let burn = analytics.burnRate
+        let eff = analytics.efficiency
+        let deltaRatio = analytics.periodDelta.costChangeRatio
+        let deltaText = AnalyticsFormat.deltaBadgeText(deltaRatio, rangeLabel: timeRangeLabel)
+        let deltaColor: Color = {
+            guard let r = deltaRatio else { return .secondary }
+            if r <= -0.02 { return CoralPalette.cacheAccent(for: colorScheme) }
+            if r >= 0.02 { return CoralPalette.primaryAccent(for: colorScheme) }
+            return .secondary
+        }()
+        let discountPct = AnalyticsFormat.percentInt(eff.effectiveCacheDiscount)
+        let hitPct = AnalyticsFormat.percentInt(eff.cacheHitRate)
+        let peakSub: String = {
+            if let key = burn.peakDayKey, burn.peakDayCostUSD > 0.0001 {
+                return "\(AnalyticsFormat.shortDayKey(key)) · \(NumberFormatting.compactUSD(burn.peakDayCostUSD))"
+            }
+            return "No peak day yet"
+        }()
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Pace & Efficiency")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let deltaText {
+                    Text(deltaText)
+                        .font(AppTypography.monoCaption(10))
+                        .foregroundStyle(deltaColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(deltaColor.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .help("Spend change compared to the previous \(timeRangeLabel) period")
+                }
+            }
+
+            VStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    metricCell(
+                        label: "Monthly Run-Rate",
+                        value: NumberFormatting.compactUSD(burn.projectedMonthlyUSD),
+                        sub: "Avg \(NumberFormatting.compactUSD(burn.avgActiveDayCostUSD))/active day",
+                        valueColor: .primary,
+                        helpText: "Projected 30-day spend based on active window pace"
+                    )
+
+                    metricCell(
+                        label: "Unit Cost",
+                        value: "\(AnalyticsFormat.unitUSD(eff.costPerTurn))/turn",
+                        sub: "\(NumberFormatting.compactUSD(eff.costPerMillionTokens))/1M tok",
+                        valueColor: .primary,
+                        helpText: "Average API equivalent cost per turn and per 1M total tokens"
+                    )
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    metricCell(
+                        label: "Cache Discount",
+                        value: "\(discountPct)%",
+                        sub: "Hit \(hitPct)%",
+                        valueColor: CoralPalette.cacheAccent(for: colorScheme),
+                        helpText: "Effective prompt caching savings share of gross API value"
+                    )
+
+                    metricCell(
+                        label: "Records",
+                        value: "\(longestStreakDays)d best streak",
+                        sub: peakSub,
+                        valueColor: .primary,
+                        helpText: "All-time longest consecutive coding streak and peak day in range"
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dashboardCard(padding: 16)
+    }
+
+    private func metricCell(
+        label: String,
+        value: String,
+        sub: String,
+        valueColor: Color,
+        helpText: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(AppTypography.metricNumber(14))
+                .foregroundStyle(valueColor)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(sub)
+                .font(AppTypography.monoCaption(10))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(helpText)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label): \(value), \(sub)")
+    }
+}
+
+// MARK: - Shared Proportional Provider Bar & Sparkline
+
+/// Exact-width proportional split bar guaranteeing active small provider shares never collapse to 0pt or overflow.
+private struct ProviderSplitBar: View {
+    let claudeCost: Double
+    let codexCost: Double
+    let agyCost: Double
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        GeometryReader { geo in
+            let segments: [(color: Color, weight: Double)] = [
+                (CoralPalette.claudeAccent(for: colorScheme), claudeCost),
+                (CoralPalette.codexAccent(for: colorScheme), codexCost),
+                (CoralPalette.agyAccent(for: colorScheme), agyCost)
+            ].filter { $0.weight > 0.0001 }
+
+            let totalWeight = segments.reduce(0.0) { $0 + $1.weight }
+            if segments.isEmpty || totalWeight <= 0.0001 {
+                Capsule().fill(Color.primary.opacity(0.09))
+            } else {
+                let gap: CGFloat = 2
+                let gapTotal = gap * CGFloat(max(0, segments.count - 1))
+                let usableWidth = max(0, geo.size.width - gapTotal)
+                let minSegWidth: CGFloat = min(4, usableWidth / CGFloat(segments.count))
+                let remainingWidth = max(0, usableWidth - minSegWidth * CGFloat(segments.count))
+
+                HStack(spacing: gap) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                        let w = minSegWidth + remainingWidth * CGFloat(seg.weight / totalWeight)
+                        Capsule()
+                            .fill(seg.color)
+                            .frame(width: w)
+                    }
+                }
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+private struct ProjectMiniSparkline: View {
+    let dailyCosts: [Double]
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let accent = CoralPalette.primaryAccent(for: colorScheme)
+        let maxVal = dailyCosts.max() ?? 0
+
+        Canvas { context, size in
+            let count = max(1, dailyCosts.count)
+            let gap: CGFloat = 1.5
+            let barW = max(1.5, (size.width - gap * CGFloat(max(0, count - 1))) / CGFloat(count))
+
+            if maxVal <= 0.0001 {
+                var base = Path()
+                base.move(to: CGPoint(x: 0, y: size.height - 2))
+                base.addLine(to: CGPoint(x: size.width, y: size.height - 2))
+                context.stroke(base, with: .color(Color.primary.opacity(0.14)), lineWidth: 1)
+                return
+            }
+
+            for (idx, val) in dailyCosts.enumerated() {
+                let x = CGFloat(idx) * (barW + gap)
+                let norm = CGFloat(val / maxVal)
+                let h = val > 0.0001 ? max(2.5, (size.height - 2) * norm) : 1.5
+                let rect = CGRect(x: x, y: size.height - h, width: barW, height: h)
+                let path = Path(roundedRect: rect, cornerRadius: 1)
+                let color = val > 0.0001 ? accent.opacity(0.45 + 0.55 * Double(norm)) : Color.primary.opacity(0.09)
+                context.fill(path, with: .color(color))
+            }
+        }
+        .frame(width: 68, height: 22)
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Interactive Rows & Helpers
 
 private struct HoverLinkButton: View {
@@ -1007,25 +1677,11 @@ private struct CompactProjectRow: View {
                         .monospacedDigit()
                 }
                 if proj.claudeCostUSD > 0 || proj.codexCostUSD > 0 || proj.agyCostUSD > 0 {
-                    GeometryReader { geo in
-                        let activeSegments = (proj.claudeCostUSD > 0 ? 1 : 0) + (proj.codexCostUSD > 0 ? 1 : 0) + (proj.agyCostUSD > 0 ? 1 : 0)
-                        let usableWidth = max(0, geo.size.width - CGFloat(max(0, activeSegments - 1)) * 2)
-                        HStack(spacing: 2) {
-                            if proj.claudeCostUSD > 0 {
-                                Capsule().fill(CoralPalette.claudeAccent(for: colorScheme))
-                                    .frame(width: max(4, usableWidth * CGFloat(proj.claudeShare)))
-                            }
-                            if proj.codexCostUSD > 0 {
-                                Capsule().fill(CoralPalette.codexAccent(for: colorScheme))
-                                    .frame(width: max(4, usableWidth * CGFloat(proj.codexShare)))
-                            }
-                            if proj.agyCostUSD > 0 {
-                                Capsule().fill(CoralPalette.agyAccent(for: colorScheme))
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                    }
-                    .frame(height: 6)
+                    ProviderSplitBar(
+                        claudeCost: proj.claudeCostUSD,
+                        codexCost: proj.codexCostUSD,
+                        agyCost: proj.agyCostUSD
+                    )
                 }
             }
             .padding(.horizontal, 8)
@@ -1035,7 +1691,7 @@ private struct CompactProjectRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Open Projects breakdown")
+        .help("Inspect \(proj.project) in Projects")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(proj.project): \(NumberFormatting.compactUSD(proj.costUSD))")
     }
@@ -1043,68 +1699,120 @@ private struct CompactProjectRow: View {
 
 private struct ProjectTableRow: View {
     let proj: ProjectStat
+    let isSelected: Bool
+    let onSelect: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(proj.project)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Text("\(proj.sessions) sessions")
+        let accent = CoralPalette.primaryAccent(for: colorScheme)
+        let hitPct = AnalyticsFormat.percentInt(proj.cacheHitRate)
+
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text(proj.project)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isSelected ? accent : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isSelected {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(accent)
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        Text("\(proj.sessions) \(proj.sessions == 1 ? "session" : "sessions")")
+                        if let lastDay = proj.lastActiveDay {
+                            Text("· \(AnalyticsFormat.relativeDayLabel(lastDay))")
+                        }
+                    }
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                ProjectMiniSparkline(dailyCosts: proj.dailyCosts)
+                    .frame(width: 68, alignment: .leading)
+                    .help("14-day daily spend sparkline")
+
+                ProviderSplitBar(
+                    claudeCost: proj.claudeCostUSD,
+                    codexCost: proj.codexCostUSD,
+                    agyCost: proj.agyCostUSD
+                )
+                .frame(width: 112, alignment: .leading)
+                .help("Claude \(AnalyticsFormat.percentInt(proj.claudeShare))% · Codex \(AnalyticsFormat.percentInt(proj.codexShare))% · Antigravity \(AnalyticsFormat.percentInt(proj.agyShare))%")
+                .accessibilityLabel("Claude \(AnalyticsFormat.percentInt(proj.claudeShare)) percent, Codex \(AnalyticsFormat.percentInt(proj.codexShare)) percent, Antigravity \(AnalyticsFormat.percentInt(proj.agyShare)) percent")
+
+                Text(AnalyticsFormat.compactInt(proj.turns))
+                    .font(AppTypography.monoCaption(11.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 56, alignment: .trailing)
+
+                Text("\(hitPct)%")
+                    .font(AppTypography.monoCaption(11.5))
+                    .foregroundStyle(hitPct > 0 ? CoralPalette.cacheAccent(for: colorScheme) : .secondary)
+                    .monospacedDigit()
+                    .frame(width: 60, alignment: .trailing)
+
+                Text(NumberFormatting.compactTokens(proj.totalTokens))
+                    .font(AppTypography.monoCaption(11.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 72, alignment: .trailing)
+
+                Text("+\(NumberFormatting.compactUSD(proj.cacheSavedUSD))")
+                    .font(AppTypography.monoCaption(11.5))
+                    .foregroundStyle(CoralPalette.cacheAccent(for: colorScheme))
+                    .monospacedDigit()
+                    .frame(width: 80, alignment: .trailing)
+
+                Text(NumberFormatting.compactUSD(proj.costUSD))
+                    .font(AppTypography.monoCaption(12.5))
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .frame(width: 76, alignment: .trailing)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 2) {
-                if proj.claudeCostUSD > 0 {
-                    Capsule().fill(CoralPalette.claudeAccent(for: colorScheme))
-                        .frame(width: max(4, 120 * CGFloat(proj.claudeShare)), height: 6)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(
+                isSelected
+                    ? accent.opacity(0.09)
+                    : (isHovered ? Color.primary.opacity(0.04) : Color.clear)
+            )
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Rectangle()
+                        .fill(accent)
+                        .frame(width: 3)
                 }
-                if proj.codexCostUSD > 0 {
-                    Capsule().fill(CoralPalette.codexAccent(for: colorScheme))
-                        .frame(width: max(4, 120 * CGFloat(proj.codexShare)), height: 6)
-                }
-                if proj.agyCostUSD > 0 {
-                    Capsule().fill(CoralPalette.agyAccent(for: colorScheme))
-                        .frame(width: max(4, 120 * CGFloat(proj.agyShare)), height: 6)
-                }
-                Spacer(minLength: 0)
             }
-            .frame(width: 148, alignment: .leading)
-            .accessibilityLabel("Claude \(Int((proj.claudeShare * 100).rounded())) percent, Codex \(Int((proj.codexShare * 100).rounded())) percent, Antigravity \(Int((proj.agyShare * 100).rounded())) percent")
-
-            Text(NumberFormatting.compactTokens(proj.totalTokens))
-                .font(AppTypography.monoCaption(12))
-                .foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .trailing)
-
-            Text("+\(NumberFormatting.compactUSD(proj.cacheSavedUSD))")
-                .font(AppTypography.monoCaption(12))
-                .foregroundStyle(CoralPalette.cacheAccent(for: colorScheme))
-                .frame(width: 96, alignment: .trailing)
-
-            Text(NumberFormatting.compactUSD(proj.costUSD))
-                .font(AppTypography.monoCaption(12.5))
-                .fontWeight(.semibold)
-                .frame(width: 96, alignment: .trailing)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .help("Click to inspect daily trend, hourly cadence, and models for \(proj.project)")
         .contextMenu {
+            Button("Inspect Project Details") {
+                onSelect()
+            }
             Button("Copy Project Summary") {
-                let text = "\(proj.project): \(NumberFormatting.compactUSD(proj.costUSD)) API eq. · \(NumberFormatting.compactTokens(proj.totalTokens)) tokens · \(proj.sessions) sessions"
+                let text = "\(proj.project): \(NumberFormatting.compactUSD(proj.costUSD)) API eq. · \(NumberFormatting.compactTokens(proj.totalTokens)) tokens · \(proj.turns) turns · \(hitPct)% cache hit · \(proj.sessions) sessions"
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
         }
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(proj.project): \(NumberFormatting.compactUSD(proj.costUSD)), \(proj.turns) turns, \(hitPct) percent cache hit")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityHint("Click to toggle project detail breakdown")
     }
 }
 
@@ -1126,63 +1834,121 @@ private struct ModelTableRow: View {
         case .codex: CoralPalette.codexAccent(for: colorScheme)
         case .antigravity, .none: CoralPalette.agyAccent(for: colorScheme)
         }
+        let hitPct = AnalyticsFormat.percentInt(model.cacheHitRate)
+        let costPerMillion = model.totalTokens > 0
+            ? (model.costUSD * 1_000_000.0 / Double(model.totalTokens))
+            : 0.0
+        let totalCacheTok = model.cacheReadTokens + model.cacheCreateTokens
+
+        let rowTooltip: String = {
+            var parts = [
+                "\(model.model) (\(providerLabel))",
+                "\(model.turns) turns",
+                "Cache hit \(hitPct)%",
+                "\(AnalyticsFormat.unitUSD(costPerMillion))/1M tok"
+            ]
+            if model.cacheSavedUSD > 0.0001 {
+                parts.append("+\(NumberFormatting.compactUSD(model.cacheSavedUSD)) cache saved")
+            }
+            if model.isEstimated {
+                parts.append("Estimated pricing")
+            }
+            return parts.joined(separator: " · ")
+        }()
 
         HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(providerColor)
-                    .frame(width: 7, height: 7)
-                Text(model.model)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text(providerLabel)
-                    .font(AppTypography.monoCaption(10))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                    .fixedSize()
-                if model.isEstimated {
-                    Text("~est.")
-                        .font(AppTypography.monoCaption(10))
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(providerColor)
+                        .frame(width: 7, height: 7)
+                    Text(model.model)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                HStack(spacing: 4) {
+                    Text(providerLabel)
+                        .font(AppTypography.monoCaption(9.5))
+                        .foregroundStyle(providerColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(providerColor.opacity(0.11), in: Capsule())
                         .fixedSize()
-                        .help("Estimated API pricing from closest model family")
+                    if model.isEstimated {
+                        Text("~est.")
+                            .font(AppTypography.monoCaption(9.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .help("Estimated API pricing from closest model family")
+                    }
+                    if model.cacheSavedUSD > 0.0001 {
+                        Text("+\(NumberFormatting.compactUSD(model.cacheSavedUSD)) saved")
+                            .font(AppTypography.monoCaption(9.5))
+                            .foregroundStyle(CoralPalette.cacheAccent(for: colorScheme))
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            Text(AnalyticsFormat.compactInt(model.turns))
+                .font(AppTypography.monoCaption(11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(width: 44, alignment: .trailing)
+
             Text(NumberFormatting.compactTokens(model.inputTokens))
-                .font(AppTypography.monoCaption(11.5))
+                .font(AppTypography.monoCaption(11))
                 .foregroundStyle(.secondary)
-                .frame(width: 72, alignment: .trailing)
+                .monospacedDigit()
+                .frame(width: 50, alignment: .trailing)
+
             Text(NumberFormatting.compactTokens(model.outputTokens))
-                .font(AppTypography.monoCaption(11.5))
+                .font(AppTypography.monoCaption(11))
                 .foregroundStyle(.secondary)
-                .frame(width: 72, alignment: .trailing)
-            Text(NumberFormatting.compactTokens(model.cacheReadTokens + model.cacheCreateTokens))
-                .font(AppTypography.monoCaption(11.5))
+                .monospacedDigit()
+                .frame(width: 50, alignment: .trailing)
+
+            Text(NumberFormatting.compactTokens(totalCacheTok))
+                .font(AppTypography.monoCaption(11))
                 .foregroundStyle(CoralPalette.cacheAccent(for: colorScheme))
-                .frame(width: 72, alignment: .trailing)
+                .monospacedDigit()
+                .frame(width: 50, alignment: .trailing)
+
+            Text("\(hitPct)%")
+                .font(AppTypography.monoCaption(11))
+                .foregroundStyle(hitPct > 0 ? CoralPalette.cacheAccent(for: colorScheme) : .secondary)
+                .monospacedDigit()
+                .frame(width: 40, alignment: .trailing)
+
+            Text(AnalyticsFormat.unitUSD(costPerMillion))
+                .font(AppTypography.monoCaption(11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(width: 50, alignment: .trailing)
+
             Text(NumberFormatting.compactUSD(model.costUSD))
-                .font(AppTypography.monoCaption(12))
+                .font(AppTypography.monoCaption(11.5))
                 .fontWeight(.semibold)
-                .frame(width: 80, alignment: .trailing)
+                .monospacedDigit()
+                .frame(width: 60, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
+        .help(rowTooltip)
         .contextMenu {
             Button("Copy Model Summary") {
-                let text = "\(model.model) (\(providerLabel)): \(NumberFormatting.compactUSD(model.costUSD)) API eq. · \(NumberFormatting.compactTokens(model.totalTokens)) tokens"
+                let text = "\(model.model) (\(providerLabel)): \(NumberFormatting.compactUSD(model.costUSD)) API eq. · \(model.turns) turns · \(hitPct)% cache hit · \(AnalyticsFormat.unitUSD(costPerMillion))/1M tok · \(NumberFormatting.compactTokens(model.totalTokens)) tokens"
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(model.model) on \(providerLabel): \(NumberFormatting.compactUSD(model.costUSD))")
+        .accessibilityLabel("\(model.model) on \(providerLabel): \(NumberFormatting.compactUSD(model.costUSD)), \(model.turns) turns, \(hitPct) percent cache hit, \(AnalyticsFormat.unitUSD(costPerMillion)) per million tokens")
     }
 }

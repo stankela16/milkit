@@ -21,6 +21,7 @@
 		6FE22005C8913CD102534615 /* VelocityCurveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0BE6671FC4DB7F16A8BFC78 /* VelocityCurveView.swift */; };
 		784521E75D74514947FC6732 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DAE940712A68832EC8674C5 /* AppState.swift */; };
 		78A5CF79D87A18A179291331 /* Coral3DHeatmapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7ADA0053723FC5A689C22B /* Coral3DHeatmapView.swift */; };
+		7CE1F68B6231EA9CF68B35D6 /* ProjectDetailDrawerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0538A3B7BD3BB5D1016E97F1 /* ProjectDetailDrawerView.swift */; };
 		7E87D20EFA1A9C7BFB70F6EF /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D683F9D8EFC5AA5DCD5745F /* SettingsView.swift */; };
 		7F0CB90D81CBC7FF538AFE5E /* morph_3d.caf in Resources */ = {isa = PBXBuildFile; fileRef = AFEAD296DED3F232CA538002 /* morph_3d.caf */; };
 		86EBA38818430DDA19C5324F /* UsageParsers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 321FAE52E4902F92CF8393B5 /* UsageParsers.swift */; };
@@ -34,6 +35,7 @@
 		E2C2075FF4B237A02B6B2A7B /* CoralTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75AAEE1CF6E686A301F28639 /* CoralTheme.swift */; };
 		E5E1FC946E2151B165EFCA55 /* SoundEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C68BC19A2E8A2C7D77D336A /* SoundEngine.swift */; };
 		EA605CB2ED0AC035F65B719A /* ProtobufReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD2995D1F3001B16EF37E16E /* ProtobufReader.swift */; };
+		ED3ED5EEF93B780A2B893792 /* InsightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 522BB5BA655E30011F19D0C1 /* InsightsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -47,6 +49,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		0538A3B7BD3BB5D1016E97F1 /* ProjectDetailDrawerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectDetailDrawerView.swift; sourceTree = "<group>"; };
 		097CF535EB51F84860CB841D /* PricingCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PricingCatalog.swift; sourceTree = "<group>"; };
 		101852E3669920F1C7A13DDE /* click.caf */ = {isa = PBXFileReference; path = click.caf; sourceTree = "<group>"; };
 		16883EA010FD74D4ABB017D6 /* UsageEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageEngineTests.swift; sourceTree = "<group>"; };
@@ -56,6 +59,7 @@
 		21D221CE7F8EE4AD47FE0C28 /* live_chime.caf */ = {isa = PBXFileReference; path = live_chime.caf; sourceTree = "<group>"; };
 		321FAE52E4902F92CF8393B5 /* UsageParsers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageParsers.swift; sourceTree = "<group>"; };
 		4DAE940712A68832EC8674C5 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		522BB5BA655E30011F19D0C1 /* InsightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsightsView.swift; sourceTree = "<group>"; };
 		57027180F4D9CAB2BBC7999F /* morph_2d.caf */ = {isa = PBXFileReference; path = morph_2d.caf; sourceTree = "<group>"; };
 		6C3C3323779BE2608562C11D /* DesktopPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPanelController.swift; sourceTree = "<group>"; };
 		75AAEE1CF6E686A301F28639 /* CoralTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoralTheme.swift; sourceTree = "<group>"; };
@@ -103,6 +107,8 @@
 				AA7ADA0053723FC5A689C22B /* Coral3DHeatmapView.swift */,
 				87AF25EDF432AAAB37DDF042 /* DashboardView.swift */,
 				B8F0F0036E9AD035778441D3 /* DesktopWidgetView.swift */,
+				522BB5BA655E30011F19D0C1 /* InsightsView.swift */,
+				0538A3B7BD3BB5D1016E97F1 /* ProjectDetailDrawerView.swift */,
 				1D683F9D8EFC5AA5DCD5745F /* SettingsView.swift */,
 				C0BE6671FC4DB7F16A8BFC78 /* VelocityCurveView.swift */,
 			);
@@ -319,8 +325,10 @@
 				D68B9DECE973CCD529025789 /* DashboardView.swift in Sources */,
 				5227FDF337EB3722F9BF1617 /* DesktopPanelController.swift in Sources */,
 				401133B89B44C810AF235F1A /* DesktopWidgetView.swift in Sources */,
+				ED3ED5EEF93B780A2B893792 /* InsightsView.swift in Sources */,
 				58EA249F3060B13FB8413367 /* MilkitApp.swift in Sources */,
 				CAD52FD2D1ABFF2A0F24CD26 /* PricingCatalog.swift in Sources */,
+				7CE1F68B6231EA9CF68B35D6 /* ProjectDetailDrawerView.swift in Sources */,
 				EA605CB2ED0AC035F65B719A /* ProtobufReader.swift in Sources */,
 				6EF27392757C3D37878D5340 /* QuotaReader.swift in Sources */,
 				69A8F4A652E72212FFB9ED75 /* RollupStore.swift in Sources */,

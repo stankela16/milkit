@@ -62,23 +62,39 @@ public struct SettingsView: View {
                 Toggle("Play Tactile UI Sounds", isOn: $state.soundEffectsEnabled)
                     .help("Play subtle glass/marimba sounds on click, hover, 2D/3D morph, and live token arrivals")
 
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    let volumePercent = Int((state.soundVolume * 100).rounded())
                     Text("Volume")
                     Slider(value: $state.soundVolume, in: 0.05...1.0)
                         .disabled(!state.soundEffectsEnabled)
                         .help("Adjust UI sound effect volume")
+                        .accessibilityLabel("Sound volume")
+                        .accessibilityValue("\(volumePercent) percent")
+                    Text("\(volumePercent)%")
+                        .font(AppTypography.monoCaption(11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(width: 34, alignment: .trailing)
                     Button("Test") {
                         SoundEngine.shared.play(.morph3D, force: true)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
                     .help("Preview the 3D morph chime")
+                    Button("Preview Spend") {
+                        state.triggerSpendPreview()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Trigger a sample spend animation and chime on the desktop widget")
                 }
             }
 
             Section("Shortcuts & Data") {
                 LabeledContent("Open Dashboard", value: "⌃⌥T (Global)")
-                LabeledContent("Tabs · 2D/3D · Refresh", value: "⌘1–3 · ⌘D · ⌘R")
+                LabeledContent("Tabs · 2D/3D · Refresh", value: "⌘1–4 · ⌘D · ⌘⌥D · ⌘R · ⌘,")
 
                 HStack(spacing: 12) {
                     Button("Refresh Local Sources") {
@@ -97,7 +113,7 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 660)
+        .frame(width: 460, height: 540)
         .preferredColorScheme(state.preferredColorScheme)
         .confirmationDialog(
             "Rebuild Local SQLite Index?",

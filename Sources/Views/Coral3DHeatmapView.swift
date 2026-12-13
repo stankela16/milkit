@@ -258,11 +258,16 @@ public struct Coral3DHeatmapView: View {
     public let is3D: Bool
     public let compact: Bool
     public let selectedDayID: String?
+    public let spendPulseID: UUID?
+    public let spendPulseIntensity: Double
+    public let spendPulseColor: Color?
     public let onHoverDay: (DayActivity?) -> Void
     public let onSelectDay: (DayActivity) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isHeatmapFocused: Bool
 
     @State private var morphFrom: Double
     @State private var morphTo: Double
@@ -276,6 +281,10 @@ public struct Coral3DHeatmapView: View {
     @State private var isHoveringHUD = false
     @State private var morphSettleTask: Task<Void, Never>?
     @State private var orbitSettleTask: Task<Void, Never>?
+    @State private var spendPulseStart: Date?
+    @State private var spendPulseTask: Task<Void, Never>?
+    @State private var activeSpendPulseIntensity: Double = 0.65
+    @State private var activeSpendPulseColor: Color?
     @State private var orbitRig = HeatmapOrbitRig()
     @State private var hoveredCellKey: String?
     @State private var focusedCellIndex: Int?
@@ -289,6 +298,9 @@ public struct Coral3DHeatmapView: View {
         is3D: Bool,
         compact: Bool = false,
         selectedDayID: String? = nil,
+        spendPulseID: UUID? = nil,
+        spendPulseIntensity: Double = 0,
+        spendPulseColor: Color? = nil,
         onHoverDay: @escaping (DayActivity?) -> Void = { _ in },
         onSelectDay: @escaping (DayActivity) -> Void = { _ in }
     ) {
@@ -299,6 +311,9 @@ public struct Coral3DHeatmapView: View {
         self.is3D = is3D
         self.compact = compact
         self.selectedDayID = selectedDayID
+        self.spendPulseID = spendPulseID
+        self.spendPulseIntensity = spendPulseIntensity
+        self.spendPulseColor = spendPulseColor
         self.onHoverDay = onHoverDay
         self.onSelectDay = onSelectDay
 
@@ -314,6 +329,7 @@ public struct Coral3DHeatmapView: View {
         let dayOfWeek: Int // Strictly 0 = Mon ... 6 = Sun
         let diag: Int
         let tier: Int      // 0..4
+        let isToday: Bool
         let microLabel: String
         let activity: DayActivity
     }
@@ -399,7 +415,8 @@ public struct Coral3DHeatmapView: View {
 
         var raw: [GridCell] = []
         raw.reserveCapacity(slotActivities.count)
-        for slot in slotActivities {
+        let todaySlotIndex = slotActivities.count - 1
+        for (slotIdx, slot) in slotActivities.enumerated() {
             let act = slot.activity
             let cellTier = tier(for: act.value(for: metric))
             raw.append(GridCell(
@@ -408,6 +425,7 @@ public struct Coral3DHeatmapView: View {
                 dayOfWeek: slot.dow,
                 diag: slot.week + slot.dow,
                 tier: cellTier,
+                isToday: slotIdx == todaySlotIndex,
                 microLabel: cellTier > 0 ? formatMicroLabel(activity: act, metric: metric) : "",
                 activity: act
             ))
@@ -429,6 +447,10 @@ public struct Coral3DHeatmapView: View {
 
     private func easeInOutCubic(_ t: Double) -> Double {
         t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
+    }
+
+    private func easeOutCubic(_ t: Double) -> Double {
+        1.0 - pow(1.0 - max(0, min(1, t)), 3.0)
     }
 
     private func calloutLabel(for activity: DayActivity) -> String {
@@ -453,9 +475,13 @@ public struct Coral3DHeatmapView: View {
         let tiers = CoralPalette.tiers(for: colorScheme)
         let shadowColor = CoralPalette.shadowTint(for: colorScheme)
         let isDark = colorScheme == .dark
+        let highContrast = colorSchemeContrast == .increased
         let focusedKey = focusedCellIndex.flatMap { cells.indices.contains($0) ? cells[$0].id : nil }
         let activeHoverID = hoveredCellKey ?? focusedKey
-        let needsLoop = isMorphing || isOrbitAnimating
+        let isPulsingSpend = spendPulseStart != nil
+        let needsLoop = isMorphing || isOrbitAnimating || isPulsingSpend
+        let pulseDuration: Double = reduceMotion ? 0.6 : 1.15
+        let pulseTint = activeSpendPulseColor ?? CoralPalette.primaryAccent(for: colorScheme)
 
         ZStack(alignment: .topLeading) {
             TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: !needsLoop)) { timeline in
@@ -470,6 +496,11 @@ public struct Coral3DHeatmapView: View {
                 let pitchAdd = orbitRig.pitchAdd * easeP
                 let zoom = CGFloat(1.0 + (orbitRig.zoom - 1.0) * easeP)
                 let pan = CGPoint(x: orbitRig.panX * easeP, y: orbitRig.panY * easeP)
+                let pulseProgress: Double? = spendPulseStart.flatMap { start in
+                    let elapsed = timeline.date.timeIntervalSince(start)
+                    guard elapsed >= 0, elapsed < pulseDuration else { return nil }
+                    return elapsed / pulseDuration
+                }
 
                 Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: false) { context, size in
                     let geom = LayoutGeometry(
@@ -640,22 +671,58 @@ public struct Coral3DHeatmapView: View {
 
                         let alpha2D = reduceMotion ? (1.0 - p) : (p <= 0.001 ? 1.0 : 0.0)
                         let alpha3D = reduceMotion ? p : (p >= 0.999 ? 1.0 : 0.0)
+                        let todayPulseP: Double? = cell.isToday ? pulseProgress : nil
 
                         // Resting 2D rounded square (or Reduce Motion crossfade)
                         if alpha2D > 0.01 {
                             let flatPt = geom.flatCenter(week: cell.week, day: cell.dayOfWeek)
-                            let lift: CGFloat = (isHovered || isSelected) ? 2.0 : 0
+                            var lift: CGFloat = (isHovered || isSelected) ? 2.0 : 0
+                            var expand2D: CGFloat = 0
+                            if let pp = todayPulseP, !reduceMotion {
+                                let rawPop = sin(pp * .pi * 2.0) * exp(-pp * 3.6) * activeSpendPulseIntensity
+                                let popPos = max(0.0, rawPop)
+                                lift = max(lift, CGFloat(min(2.4, popPos * 2.6)))
+                                expand2D = CGFloat(min(1.5, popPos * 1.4))
+                            }
+                            let cellSide = geom.flatCell + expand2D * 2.0
                             let rect = CGRect(
-                                x: flatPt.x - geom.flatCell / 2,
-                                y: flatPt.y - geom.flatCell / 2 - lift,
-                                width: geom.flatCell,
-                                height: geom.flatCell
+                                x: flatPt.x - cellSide / 2,
+                                y: flatPt.y - cellSide / 2 - lift,
+                                width: cellSide,
+                                height: cellSide
                             )
-                            let rr = Path(roundedRect: rect, cornerRadius: max(2.5, geom.flatCell * 0.22), style: .continuous)
+                            let cornerR = max(2.5, geom.flatCell * 0.22)
+                            let rr = Path(roundedRect: rect, cornerRadius: cornerR, style: .continuous)
                             var ctx2D = context
                             ctx2D.opacity = alpha2D
+
+                            // Expanding luminous coral border ring on live spend (2D mode)
+                            if let pp = todayPulseP, !reduceMotion {
+                                let ringExpand = CGFloat(easeOutCubic(pp)) * (compact ? 6.5 : 8.5)
+                                let ringAlpha = pow(1.0 - pp, 1.75) * (0.72 + 0.22 * activeSpendPulseIntensity)
+                                if ringAlpha > 0.01 {
+                                    let ringRect = rect.insetBy(dx: -ringExpand, dy: -ringExpand)
+                                    let ringPath = Path(
+                                        roundedRect: ringRect,
+                                        cornerRadius: cornerR + ringExpand * 0.45,
+                                        style: .continuous
+                                    )
+                                    ctx2D.stroke(ringPath, with: .color(pulseTint.opacity(ringAlpha)), lineWidth: 1.4)
+                                }
+                            }
+
                             ctx2D.fill(rr, with: .color(palette.flat))
-                            if isHovered || isSelected {
+
+                            if let pp = todayPulseP {
+                                let bloom = reduceMotion
+                                    ? sin(pp * .pi) * 0.65
+                                    : exp(-pp * 3.0) * (0.55 + 0.45 * activeSpendPulseIntensity)
+                                if bloom > 0.01 {
+                                    ctx2D.fill(rr, with: .color(pulseTint.opacity(bloom * (isDark ? 0.34 : 0.26))))
+                                    let rim = isDark ? CoralPalette.c100.color : pulseTint
+                                    ctx2D.stroke(rr, with: .color(rim.opacity(min(1.0, bloom * 0.92))), lineWidth: 1.4)
+                                }
+                            } else if isHovered || isSelected {
                                 let rim = isDark ? CoralPalette.c200.color : CoralPalette.c700.color
                                 ctx2D.stroke(rr, with: .color(rim), lineWidth: 1.4)
                             }
@@ -672,7 +739,17 @@ public struct Coral3DHeatmapView: View {
                         // Resting 3D rotated isometric prism (or Reduce Motion crossfade)
                         if alpha3D > 0.01 {
                             let baseH = geom.tierHeight(cell.tier)
-                            let lift: CGFloat = isHovered ? geom.hoverLift : (isSelected ? geom.selectLift : 0)
+                            let baseLift: CGFloat = isHovered ? geom.hoverLift : (isSelected ? geom.selectLift : 0)
+                            let pulseLift: CGFloat
+                            if let pp = todayPulseP, !reduceMotion {
+                                let rawLift = sin(pp * .pi * 2.5) * exp(-pp * 3.8) * (4.5 * activeSpendPulseIntensity)
+                                pulseLift = CGFloat(min(5.0, max(0.0, rawLift)))
+                            } else {
+                                pulseLift = 0
+                            }
+                            let lift: CGFloat = isHovered
+                                ? max(baseLift, pulseLift)
+                                : min(geom.hoverLift, baseLift + pulseLift)
                             let h = max(1.5, baseH) + lift * CGFloat(alpha3D)
                             let center = geom.isoCenter(week: cell.week, day: cell.dayOfWeek)
 
@@ -681,6 +758,50 @@ public struct Coral3DHeatmapView: View {
 
                             var ctx3D = context
                             ctx3D.opacity = alpha3D
+
+                            // Expanding isometric diamond halo ring on the base floor around today's tower
+                            if let pp = todayPulseP, !reduceMotion {
+                                let ringScale = 1.0 + CGFloat(easeOutCubic(pp)) * (compact ? 0.92 : 1.12)
+                                let ringAlpha = pow(1.0 - pp, 1.8) * (0.70 + 0.24 * activeSpendPulseIntensity)
+                                if ringAlpha > 0.01 {
+                                    let ringVerts = verts.map { v in
+                                        CGPoint(
+                                            x: center.x + (v.x - center.x) * ringScale,
+                                            y: center.y + (v.y - center.y) * ringScale
+                                        )
+                                    }
+                                    var ringPath = Path()
+                                    ringPath.move(to: ringVerts[0])
+                                    ringPath.addLine(to: ringVerts[1])
+                                    ringPath.addLine(to: ringVerts[2])
+                                    ringPath.addLine(to: ringVerts[3])
+                                    ringPath.closeSubpath()
+                                    ctx3D.stroke(
+                                        ringPath,
+                                        with: .color(pulseTint.opacity(ringAlpha)),
+                                        lineWidth: compact ? 1.35 : 1.6
+                                    )
+
+                                    let innerScale = 1.0 + (ringScale - 1.0) * 0.55
+                                    let innerVerts = verts.map { v in
+                                        CGPoint(
+                                            x: center.x + (v.x - center.x) * innerScale,
+                                            y: center.y + (v.y - center.y) * innerScale
+                                        )
+                                    }
+                                    var innerPath = Path()
+                                    innerPath.move(to: innerVerts[0])
+                                    innerPath.addLine(to: innerVerts[1])
+                                    innerPath.addLine(to: innerVerts[2])
+                                    innerPath.addLine(to: innerVerts[3])
+                                    innerPath.closeSubpath()
+                                    ctx3D.stroke(
+                                        innerPath,
+                                        with: .color(CoralPalette.c300.color.opacity(ringAlpha * 0.42)),
+                                        lineWidth: 0.9
+                                    )
+                                }
+                            }
 
                             // Draw front-facing side quads (edges moving right-to-left: pB.x < pA.x)
                             for i in 0..<4 {
@@ -724,16 +845,39 @@ public struct Coral3DHeatmapView: View {
                                 topFillColor = palette.top
                             }
 
-                            if isDark && (cell.tier == 4 || isHovered) {
+                            let pulseBloom: Double = {
+                                guard let pp = todayPulseP else { return 0 }
+                                return reduceMotion
+                                    ? sin(pp * .pi) * 0.65
+                                    : exp(-pp * 3.0) * (0.55 + 0.45 * activeSpendPulseIntensity)
+                            }()
+
+                            if pulseBloom > 0.01 && !reduceMotion {
+                                var glowCtx = ctx3D
+                                let glowAlpha = pulseBloom * (isDark ? 0.78 : 0.48)
+                                glowCtx.addFilter(.shadow(color: pulseTint.opacity(glowAlpha), radius: compact ? 5.5 : 8))
+                                glowCtx.fill(topPath, with: .color(topFillColor))
+                                ctx3D.fill(topPath, with: .color(pulseTint.opacity(pulseBloom * (isDark ? 0.38 : 0.28))))
+                            } else if isDark && (cell.tier == 4 || isHovered) {
                                 var glowCtx = ctx3D
                                 let glowColor = isHovered ? CoralPalette.c300.color.opacity(0.55) : CoralPalette.c300.color.opacity(0.38)
                                 glowCtx.addFilter(.shadow(color: glowColor, radius: compact ? 4 : 6))
                                 glowCtx.fill(topPath, with: .color(topFillColor))
                             } else {
                                 ctx3D.fill(topPath, with: .color(topFillColor))
+                                if pulseBloom > 0.01 {
+                                    ctx3D.fill(topPath, with: .color(pulseTint.opacity(pulseBloom * 0.22)))
+                                }
                             }
 
-                            if isHovered || isSelected {
+                            if pulseBloom > 0.01 {
+                                let pulseRim = isDark ? CoralPalette.c100.color : pulseTint
+                                ctx3D.stroke(
+                                    topPath,
+                                    with: .color(pulseRim.opacity(min(1.0, pulseBloom * 0.92))),
+                                    lineWidth: 1.25
+                                )
+                            } else if isHovered || isSelected {
                                 let rimColor = isDark ? CoralPalette.c200.color.opacity(0.88) : CoralPalette.c700.color.opacity(0.88)
                                 ctx3D.stroke(topPath, with: .color(rimColor), lineWidth: isHovered ? 1.2 : 1.0)
                             } else if isDark && cell.tier >= 3 {
@@ -754,7 +898,11 @@ public struct Coral3DHeatmapView: View {
                             Text(labelText)
                                 .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
-                                .foregroundStyle(isDark ? Color.white : Color.black.opacity(0.92))
+                                .foregroundStyle(
+                                    highContrast
+                                        ? (isDark ? Color.white : Color.black)
+                                        : (isDark ? Color.white : Color.black.opacity(0.92))
+                                )
                         )
                         let textSize = resolved.measure(in: size)
                         let pillW = textSize.width + 16
@@ -781,20 +929,28 @@ public struct Coral3DHeatmapView: View {
                             var stem = Path()
                             stem.move(to: CGPoint(x: anchorX, y: anchorY))
                             stem.addLine(to: CGPoint(x: anchorX, y: pillRect.maxY))
-                            context.stroke(stem, with: .color(accent.opacity(0.78)), lineWidth: 1.0)
+                            context.stroke(
+                                stem,
+                                with: .color(accent.opacity(highContrast ? 0.95 : 0.78)),
+                                lineWidth: highContrast ? 1.25 : 1.0
+                            )
                         }
                         let dotRect = CGRect(x: anchorX - 2, y: anchorY - 2, width: 4, height: 4)
                         context.fill(Path(ellipseIn: dotRect), with: .color(accent))
 
-                        // High-contrast floating pill with subtle shadow & border
+                        // High-contrast floating pill with subtle shadow & Increase Contrast support
                         let pillPath = Path(roundedRect: pillRect, cornerRadius: pillH / 2, style: .continuous)
                         var pillShadowCtx = context
                         pillShadowCtx.addFilter(.shadow(color: Color.black.opacity(isDark ? 0.45 : 0.18), radius: 5, y: 2))
-                        pillShadowCtx.fill(
+                        let pillFillColor = highContrast
+                            ? (isDark ? Color(red: 0.08, green: 0.07, blue: 0.08) : Color.white)
+                            : (isDark ? Color(red: 0.13, green: 0.12, blue: 0.13).opacity(0.95) : Color.white.opacity(0.96))
+                        pillShadowCtx.fill(pillPath, with: .color(pillFillColor))
+                        context.stroke(
                             pillPath,
-                            with: .color(isDark ? Color(red: 0.13, green: 0.12, blue: 0.13).opacity(0.95) : Color.white.opacity(0.96))
+                            with: .color(accent.opacity(highContrast ? 0.95 : 0.55)),
+                            lineWidth: highContrast ? 1.5 : 0.9
                         )
-                        context.stroke(pillPath, with: .color(accent.opacity(0.55)), lineWidth: 0.9)
                         context.draw(resolved, at: CGPoint(x: pillRect.midX, y: pillRect.midY))
                     }
                 }
@@ -913,7 +1069,7 @@ public struct Coral3DHeatmapView: View {
 
             // Discreet macOS Camera HUD pill (− / zoom% / + / ↺ Reset): visible on hover or whenever transformed
             if is3D && (isHoveringHeatmap || isCameraModified) {
-                cameraHUD(isDark: isDark)
+                cameraHUD(isDark: isDark, highContrast: highContrast)
                     .padding(4)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
             }
@@ -924,7 +1080,29 @@ public struct Coral3DHeatmapView: View {
         .animation(reduceMotion ? .none : .easeOut(duration: 0.16), value: isCameraModified)
         .animation(reduceMotion ? .none : .easeOut(duration: 0.16), value: isHoveringHeatmap)
         .focusable()
+        .focused($isHeatmapFocused)
         .focusEffectDisabled()
+        .onChange(of: isHeatmapFocused) { _, focused in
+            if !focused && focusedCellIndex != nil {
+                focusedCellIndex = nil
+                if hoveredCellKey == nil {
+                    onHoverDay(nil)
+                }
+            }
+        }
+        .onChange(of: spendPulseID) { oldID, newID in
+            guard let newID, newID != oldID else { return }
+            let duration: Double = reduceMotion ? 0.6 : 1.15
+            activeSpendPulseIntensity = min(1.0, max(0.25, spendPulseIntensity > 0 ? spendPulseIntensity : 0.65))
+            activeSpendPulseColor = spendPulseColor
+            spendPulseStart = Date()
+            spendPulseTask?.cancel()
+            spendPulseTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(Int((duration + 0.05) * 1000)))
+                guard !Task.isCancelled else { return }
+                spendPulseStart = nil
+            }
+        }
         .onKeyPress(.leftArrow) { stepFocusedDay(by: -1); return .handled }
         .onKeyPress(.rightArrow) { stepFocusedDay(by: 1); return .handled }
         .onKeyPress(.upArrow) { stepFocusedDay(by: -7); return .handled }
@@ -979,8 +1157,11 @@ public struct Coral3DHeatmapView: View {
         .onDisappear {
             morphSettleTask?.cancel()
             orbitSettleTask?.cancel()
+            spendPulseTask?.cancel()
             isMorphing = false
             isOrbitAnimating = false
+            spendPulseStart = nil
+            focusedCellIndex = nil
             isCameraModified = false
             zoomPercent = 100
             isHoveringHeatmap = false
@@ -1002,7 +1183,7 @@ public struct Coral3DHeatmapView: View {
     // MARK: - Compact Floating 3D Camera Controls (− / Zoom% / + / ↺ Reset)
 
     @ViewBuilder
-    private func cameraHUD(isDark: Bool) -> some View {
+    private func cameraHUD(isDark: Bool, highContrast: Bool) -> some View {
         let canZoomOut = zoomPercent > Int((HeatmapOrbitRig.minZoom * 100).rounded()) + 1
         let canZoomIn = zoomPercent < Int((HeatmapOrbitRig.maxZoom * 100).rounded()) - 1
         let zoomOutHelp = compact
@@ -1081,7 +1262,12 @@ public struct Coral3DHeatmapView: View {
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .background(Color(nsColor: .controlBackgroundColor).opacity(isDark ? 0.84 : 0.92), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+        .overlay(
+            Capsule().strokeBorder(
+                Color.primary.opacity(highContrast ? 0.34 : 0.14),
+                lineWidth: highContrast ? 1.25 : 0.75
+            )
+        )
         .contentShape(Capsule())
         .onHover { hovering in
             isHoveringHUD = hovering

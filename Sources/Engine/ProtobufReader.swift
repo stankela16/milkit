@@ -2,12 +2,14 @@ import Foundation
 
 /// Minimal, crash-safe zero-copy binary protobuf wire decoder for Antigravity SQLite blobs.
 public enum ProtobufWire {
-    public struct Field {
+    public struct Field: Sendable {
         public let number: Int
         public let wireType: UInt8
         public let varint: UInt64
         public let slice: Data
     }
+
+    private static let maxFieldNumber = 536_870_911 // (1 << 29) - 1
 
     public static func scan(_ data: Data) -> [Field] {
         var fields: [Field] = []
@@ -20,7 +22,7 @@ public enum ProtobufWire {
             i = nextIdx
             let fieldNum = Int(key >> 3)
             let wireType = UInt8(key & 0x07)
-            if fieldNum <= 0 { break }
+            if fieldNum <= 0 || fieldNum > maxFieldNumber { break }
 
             switch wireType {
             case 0: // varint
@@ -28,20 +30,21 @@ public enum ProtobufWire {
                 i = afterVal
                 fields.append(Field(number: fieldNum, wireType: 0, varint: val, slice: Data()))
             case 1: // 64-bit
-                guard i + 8 <= end else { return fields }
+                guard end - i >= 8 else { return fields }
                 let sub = data[i..<(i + 8)]
                 i += 8
                 fields.append(Field(number: fieldNum, wireType: 1, varint: 0, slice: sub))
             case 2: // length-delimited
                 guard let (len, afterLen) = readVarint(data, from: i) else { return fields }
                 i = afterLen
-                let byteCount = Int(min(len, UInt64(end - i)))
-                guard byteCount >= 0, i + byteCount <= end else { return fields }
+                let remaining = end - i
+                guard remaining >= 0, len <= UInt64(remaining) else { return fields }
+                let byteCount = Int(len)
                 let sub = data[i..<(i + byteCount)]
                 i += byteCount
                 fields.append(Field(number: fieldNum, wireType: 2, varint: 0, slice: sub))
             case 5: // 32-bit
-                guard i + 4 <= end else { return fields }
+                guard end - i >= 4 else { return fields }
                 let sub = data[i..<(i + 4)]
                 i += 4
                 fields.append(Field(number: fieldNum, wireType: 5, varint: 0, slice: sub))
@@ -60,6 +63,7 @@ public enum ProtobufWire {
         while idx < end {
             let byte = data[idx]
             idx += 1
+            if shift == 63 && byte > 1 { return nil }
             result |= UInt64(byte & 0x7F) << shift
             if (byte & 0x80) == 0 {
                 return (result, idx)
@@ -102,18 +106,26 @@ public struct AntigravityGenDecoded: Sendable {
     public var modelSlug: String = ""
     public var lastStepIndex: Int?
     public var usage: AntigravityModelUsage?
+    public var rootCascadeId: String?
+    public var parentCascadeId: String?
 }
 
 public enum AntigravityBlobDecoder {
+    @inline(__always)
+    private static func safeTokenCount(_ varint: UInt64) -> Int64 {
+        let signed = Int64(bitPattern: varint)
+        return signed > 0 ? signed : 0
+    }
+
     public static func decodeUsage(_ data: Data) -> AntigravityModelUsage {
         var u = AntigravityModelUsage()
         for f in ProtobufWire.scan(data) {
             switch (f.number, f.wireType) {
             case (1, 0): u.modelEnum = f.varint
-            case (2, 0): u.inputTokens = Int64(bitPattern: f.varint)
-            case (3, 0): u.outputTokens = Int64(bitPattern: f.varint)
-            case (4, 0): u.cacheCreateTokens = Int64(bitPattern: f.varint)
-            case (5, 0): u.cacheReadTokens = Int64(bitPattern: f.varint)
+            case (2, 0): u.inputTokens = safeTokenCount(f.varint)
+            case (3, 0): u.outputTokens = safeTokenCount(f.varint)
+            case (4, 0): u.cacheCreateTokens = safeTokenCount(f.varint)
+            case (5, 0): u.cacheReadTokens = safeTokenCount(f.varint)
             case (7, 2): u.responseId = String(data: f.slice, encoding: .utf8) ?? ""
             case (11, 2): u.apiRequestId = String(data: f.slice, encoding: .utf8) ?? ""
             default: break
@@ -175,6 +187,10 @@ public enum AntigravityBlobDecoder {
                     }
                     if k == "last_step_index", let idx = Int(v) {
                         out.lastStepIndex = idx
+                    } else if k == "root_cascade_id", !v.isEmpty {
+                        out.rootCascadeId = v
+                    } else if k == "parent_cascade_id", !v.isEmpty {
+                        out.parentCascadeId = v
                     }
                 default:
                     break
@@ -182,5 +198,111 @@ public enum AntigravityBlobDecoder {
             }
         }
         return out
+    }
+
+    /// Extracts parent/root cascade UUID strings from Antigravity `parent_references.data` blobs.
+    public static func decodeParentReferenceIds(_ data: Data) -> [String] {
+        var ids: [String] = []
+        var seen = Set<String>()
+        for f in ProtobufWire.scan(data) where f.wireType == 2 {
+            guard (f.number == 1 || f.number == 6 || f.slice.count == 36),
+                  let str = String(data: f.slice, encoding: .utf8) else { continue }
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 64, !trimmed.contains("/") else { continue }
+            if seen.insert(trimmed).inserted {
+                ids.append(trimmed)
+            }
+        }
+        return ids
+    }
+
+    /// Extracts workspace URIs/paths and parent/root cascade IDs from `trajectory_metadata_blob.data`.
+    public static func decodeTrajectoryMetadata(_ data: Data) -> (workspaceURIs: [String], cascadeIds: [String]) {
+        var uris: [String] = []
+        var seenURIs = Set<String>()
+        var ids: [String] = []
+        var seenIds = Set<String>()
+
+        @inline(__always)
+        func addURI(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if seenURIs.insert(trimmed).inserted {
+                uris.append(trimmed)
+            }
+        }
+
+        @inline(__always)
+        func addId(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 64, !trimmed.contains("/") else { return }
+            if seenIds.insert(trimmed).inserted {
+                ids.append(trimmed)
+            }
+        }
+
+        for f in ProtobufWire.scan(data) where f.wireType == 2 {
+            switch f.number {
+            case 1:
+                for sub in ProtobufWire.scan(f.slice) where sub.wireType == 2 && (sub.number == 1 || sub.number == 2) {
+                    if let s = String(data: sub.slice, encoding: .utf8), !s.isEmpty {
+                        addURI(s)
+                    }
+                }
+            case 5, 6:
+                if let s = String(data: f.slice, encoding: .utf8) {
+                    addId(s)
+                }
+            case 7:
+                if let s = String(data: f.slice, encoding: .utf8), !s.isEmpty {
+                    addURI(s)
+                }
+            default:
+                break
+            }
+        }
+
+        // Fallback printable byte scan when structured fields didn't yield a workspace path
+        if uris.isEmpty {
+            for candidate in scanPrintablePaths(in: data) {
+                addURI(candidate)
+            }
+        }
+
+        return (uris, ids)
+    }
+
+    /// Scans printable UTF-8/ASCII runs in a binary blob for `file:///` URIs or `/Developer/` / `/Desktop/Projects/` paths.
+    private static func scanPrintablePaths(in data: Data) -> [String] {
+        var results: [String] = []
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            var i = 0
+            while i < count {
+                // Skip non-printable bytes
+                while i < count && (base[i] < 0x20 || base[i] > 0x7E) { i += 1 }
+                let start = i
+                while i < count && base[i] >= 0x20 && base[i] <= 0x7E { i += 1 }
+                let len = i - start
+                guard len >= 10 else { continue }
+                let runData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + start), count: len, deallocator: .none)
+                guard let run = String(data: runData, encoding: .ascii) else { continue }
+
+                if let r = run.range(of: "file:///") {
+                    let tail = String(run[r.lowerBound...])
+                    // Stop at first quote/whitespace/control delimiter if embedded in text
+                    let clean = tail.prefix { $0 != "\"" && $0 != "'" && $0 != "\n" && $0 != "\r" }
+                    if clean.count > 8 { results.append(String(clean)) }
+                } else if let r = run.range(of: "/Users/") ?? run.range(of: "/Developer/") {
+                    let tail = String(run[r.lowerBound...])
+                    if tail.contains("/Developer/") || tail.contains("/Desktop/Projects/") || tail.contains("/Projects/") {
+                        let clean = tail.prefix { $0 != "\"" && $0 != "'" && $0 != "\n" && $0 != "\r" }
+                        if clean.count > 8 { results.append(String(clean)) }
+                    }
+                }
+            }
+        }
+        return results
     }
 }

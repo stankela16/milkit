@@ -168,6 +168,7 @@ private struct VelocitySplineChart: View {
     let selectedMetric: VelocityMetric
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var hoveredIndex: Int?
     @State private var chartSize: CGSize = .zero
@@ -262,7 +263,7 @@ private struct VelocitySplineChart: View {
                     let grad = Gradient(stops: [
                         .init(color: strokeColor.opacity(isDark ? 0.34 : 0.22), location: 0.0),
                         .init(color: strokeColor.opacity(isDark ? 0.06 : 0.04), location: 0.72),
-                        .init(color: strokeColor.opacity(isDark ? 0.16 : 0.0), location: 1.0)
+                        .init(color: strokeColor.opacity(0.0), location: 1.0)
                     ])
                     context.fill(
                         areaPath,
@@ -324,9 +325,6 @@ private struct VelocitySplineChart: View {
                     }
                 }
                 .frame(height: 176)
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
                 .background(
                     GeometryReader { proxy in
                         Color.clear
@@ -334,11 +332,12 @@ private struct VelocitySplineChart: View {
                             .onChange(of: proxy.size) { _, s in chartSize = s }
                     }
                 )
+                .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let loc):
-                        let plotW = max(10, chartSize.width - padX * 2)
-                        guard days.count >= 2 else { return }
+                        guard days.count >= 2, chartSize.width > 0 else { return }
+                        let plotW = max(20, chartSize.width - padX * 2)
                         let norm = max(0, min(1, (loc.x - padX) / plotW))
                         let idx = Int((norm * Double(days.count - 1)).rounded())
                         hoveredIndex = max(0, min(days.count - 1, idx))
@@ -346,6 +345,9 @@ private struct VelocitySplineChart: View {
                         hoveredIndex = nil
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
                 .onDisappear {
                     hoveredIndex = nil
                 }
@@ -355,16 +357,19 @@ private struct VelocitySplineChart: View {
 
                 if let idx = hoveredIndex, days.indices.contains(idx) {
                     let item = days[idx]
+                    let hoveredVal = value(for: item)
                     HStack(spacing: 8) {
                         Circle()
                             .fill(CoralPalette.curveStroke(for: colorScheme))
                             .frame(width: 6, height: 6)
                         Text(shortDate(item.date))
                             .font(.system(size: 11, weight: .semibold))
-                        Text(formattedValue(value(for: item)))
+                        Text(formattedValue(hoveredVal))
                             .font(AppTypography.monoCaption(11))
                             .monospacedDigit()
                             .foregroundStyle(CoralPalette.primaryAccent(for: colorScheme))
+                            .contentTransition(.numericText(value: hoveredVal))
+                            .animation(reduceMotion ? .none : .snappy(duration: 0.14), value: hoveredVal)
                         if !item.topProject.isEmpty {
                             Text("· \(item.topProject)")
                                 .font(.system(size: 11))

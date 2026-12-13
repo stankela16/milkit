@@ -16,6 +16,25 @@ private final class OverlayHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+/// Solid fallback container used when macOS Reduce Transparency is enabled.
+/// Resolves system background & separator colors explicitly under the panel's effective appearance
+/// so Light/Dark overrides and system appearance transitions stay accurate.
+private final class SolidFallbackContainerView: NSView {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyResolvedColors()
+    }
+
+    func applyResolvedColors(using appearance: NSAppearance? = nil) {
+        let resolvedAppearance = appearance ?? effectiveAppearance
+        resolvedAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.borderWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1.5 : 1.0
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
 /// Manages the borderless, resizable, desktop-pinned native macOS `NSPanel` wrapped in a single
 /// `NSGlassEffectView` on macOS 26+ (or frosted `NSVisualEffectView` fallback on macOS 15 Sequoia),
 /// persisting `(x, y, width, height)` cleanly and honoring `Reduce Transparency` + `Lock Position`.
@@ -170,13 +189,22 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
             panel.appearance = NSAppearance(named: .aqua)
         }
         if isUsingSolidFallback {
-            mountSolidContainer()
+            if let solid = panel.contentView as? SolidFallbackContainerView {
+                solid.applyResolvedColors(using: panel.effectiveAppearance)
+            } else {
+                mountSolidContainer()
+            }
         }
     }
 
     private func syncTransparencyPreferenceIfNeeded() {
         let shouldUseSolid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        guard shouldUseSolid != isUsingSolidFallback else { return }
+        if shouldUseSolid == isUsingSolidFallback {
+            if isUsingSolidFallback, let solid = panel.contentView as? SolidFallbackContainerView {
+                solid.applyResolvedColors(using: panel.effectiveAppearance)
+            }
+            return
+        }
         isUsingSolidFallback = shouldUseSolid
         if shouldUseSolid {
             mountSolidContainer()
@@ -239,15 +267,13 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
     }
 
     private func mountSolidContainer() {
-        let solidContainer = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
+        let solidContainer = SolidFallbackContainerView(frame: NSRect(origin: .zero, size: panel.frame.size))
         solidContainer.wantsLayer = true
         solidContainer.layer?.cornerRadius = 26
         solidContainer.layer?.cornerCurve = .continuous
         solidContainer.layer?.masksToBounds = true
-        solidContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        solidContainer.layer?.borderWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1.5 : 1.0
-        solidContainer.layer?.borderColor = NSColor.separatorColor.cgColor
         solidContainer.autoresizingMask = [.width, .height]
+        solidContainer.applyResolvedColors(using: panel.effectiveAppearance)
 
         hostingView.removeFromSuperview()
         hostingView.frame = solidContainer.bounds
