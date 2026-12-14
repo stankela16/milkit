@@ -4,6 +4,52 @@ import XCTest
 
 final class UsageEngineTests: XCTestCase {
 
+    private static let fixedNow = Date(timeIntervalSince1970: 1_795_694_400) // 2026-11-26T12:00:00Z
+
+    private static var localGregorianCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }
+
+    private func withClearedQuotaEnv(_ body: () throws -> Void) rethrows {
+        let keys = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+        var saved: [String: String?] = [:]
+        for k in keys {
+            saved[k] = ProcessInfo.processInfo.environment[k]
+            unsetenv(k)
+        }
+        defer {
+            for (k, v) in saved {
+                if let v {
+                    setenv(k, v, 1)
+                } else {
+                    unsetenv(k)
+                }
+            }
+        }
+        try body()
+    }
+
+    private func withClearedQuotaEnvAsync(_ body: () async throws -> Void) async rethrows {
+        let keys = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+        var saved: [String: String?] = [:]
+        for k in keys {
+            saved[k] = ProcessInfo.processInfo.environment[k]
+            unsetenv(k)
+        }
+        defer {
+            for (k, v) in saved {
+                if let v {
+                    setenv(k, v, 1)
+                } else {
+                    unsetenv(k)
+                }
+            }
+        }
+        try await body()
+    }
+
     func testPricingCatalogAndFallbackEstimation() {
         let opus = PricingCatalog.pricing(for: "claude-opus-5-5")
         XCTAssertFalse(opus.isEstimated)
@@ -24,7 +70,8 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let today = LocalDateFormatting.dayAndHour(from: Date())
+        let now = Self.fixedNow
+        let today = LocalDateFormatting.dayAndHour(from: now)
         let cursor = FileCursor(path: "/tmp/a.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
 
         // First streaming chunk: 100 output tokens
@@ -65,7 +112,7 @@ final class UsageEngineTests: XCTestCase {
         )
 
         try store.saveBatch(records: [rec1, rec2], cursor: cursor)
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle)
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
         XCTAssertEqual(snap.today.inputTokens, 1000)
         XCTAssertEqual(snap.today.outputTokens, 250)
         XCTAssertEqual(snap.today.cacheReadTokens, 5000)
@@ -73,19 +120,20 @@ final class UsageEngineTests: XCTestCase {
     }
 
     func testQuotaItemAutoResetAndStaleLabel() {
+        let now = Self.fixedNow
         let expired = QuotaItem(
             id: "q1",
             label: "Claude 5h",
             sublabel: "Session",
             provider: .claude,
             usedFraction: 0.85,
-            resetsAt: Date().addingTimeInterval(-300),
-            fetchedAt: Date().addingTimeInterval(-7200),
+            resetsAt: now.addingTimeInterval(-300),
+            fetchedAt: now.addingTimeInterval(-7200),
             isAvailable: true
         )
-        XCTAssertTrue(expired.isExpired)
-        XCTAssertEqual(expired.effectiveUsedPercent, 0)
-        XCTAssertNil(expired.staleLabel)
+        XCTAssertTrue(expired.isExpired(at: now))
+        XCTAssertEqual(expired.effectiveUsedPercent(at: now), 0)
+        XCTAssertNil(expired.staleLabel(at: now))
 
         let stale = QuotaItem(
             id: "q2",
@@ -93,14 +141,14 @@ final class UsageEngineTests: XCTestCase {
             sublabel: "Ultra",
             provider: .antigravity,
             usedFraction: 0.42,
-            resetsAt: Date().addingTimeInterval(3600),
-            fetchedAt: Date().addingTimeInterval(-5400),
+            resetsAt: now.addingTimeInterval(3600),
+            fetchedAt: now.addingTimeInterval(-5400),
             isAvailable: true
         )
-        XCTAssertFalse(stale.isExpired)
-        XCTAssertEqual(stale.effectiveUsedPercent, 42)
-        XCTAssertTrue(stale.isStale)
-        XCTAssertEqual(stale.staleLabel, "90m ago")
+        XCTAssertFalse(stale.isExpired(at: now))
+        XCTAssertEqual(stale.effectiveUsedPercent(at: now), 42)
+        XCTAssertTrue(stale.isStale(at: now))
+        XCTAssertEqual(stale.staleLabel(at: now), "90m ago")
     }
 
     func testProjectNormalizerAndDirectoryPaths() {
@@ -165,7 +213,8 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let today = LocalDateFormatting.dayAndHour(from: Date())
+        let now = Self.fixedNow
+        let today = LocalDateFormatting.dayAndHour(from: now)
         let cursor = FileCursor(path: "/tmp/b.jsonl", inode: 2, byteOffset: 200, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 2)
         let r1 = UsageRecord(
             dedupeKey: "k1", day: today.day, hour: today.hour,
@@ -182,7 +231,7 @@ final class UsageEngineTests: XCTestCase {
             costUSD: 0.15, cacheSavedUSD: 0, isEstimated: false
         )
         try store.saveBatch(records: [r1, r2], cursor: cursor)
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle)
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
         let detail = store.dayBreakdown(for: snap.today, providerFilter: .all)
         XCTAssertEqual(detail.projects.first?.sessions, 2)
     }
@@ -259,7 +308,8 @@ final class UsageEngineTests: XCTestCase {
         let dbURL = tmpDir.appendingPathComponent("milkit-dedupe.sqlite")
         let store = try RollupStore(dbURL: dbURL)
         try store.saveBatch(records: parsed.records, cursor: parsed.cursor)
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 30, quotas: [], ingestion: .idle)
+        let codexNow = try XCTUnwrap(LocalDateFormatting.parseISO8601("2026-11-26T15:00:00Z"))
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 30, quotas: [], ingestion: .idle, now: codexNow)
         let proj = try XCTUnwrap(snap.projects.first(where: { $0.project == "milkit" }))
         XCTAssertEqual(proj.totalTokens, 1_100_000)
         XCTAssertEqual(proj.costUSD, 1.80, accuracy: 0.001)
@@ -271,8 +321,9 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let now = Date()
-        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now) ?? now
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let yesterday = cal.date(byAdding: .day, value: -1, to: now) ?? now
         let d1 = LocalDateFormatting.dayAndHour(from: yesterday)
         let d2 = LocalDateFormatting.dayAndHour(from: now)
         let cursor = FileCursor(path: "/tmp/multiday.jsonl", inode: 9, byteOffset: 300, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 9)
@@ -292,7 +343,7 @@ final class UsageEngineTests: XCTestCase {
             costUSD: 0.15, cacheSavedUSD: 0, isEstimated: false
         )
         try store.saveBatch(records: [r1, r2], cursor: cursor)
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle)
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
         let proj = try XCTUnwrap(snap.projects.first(where: { $0.project == "nebula-api" }))
         XCTAssertEqual(proj.sessions, 1)
     }
@@ -432,7 +483,11 @@ final class UsageEngineTests: XCTestCase {
 
         let plainTempSub = tmpRoot.appendingPathComponent("plain-scratch/nested", isDirectory: true)
         try FileManager.default.createDirectory(at: plainTempSub, withIntermediateDirectories: true)
-        XCTAssertEqual(ProjectNormalizer.fromDirectoryPath(plainTempSub.path), "general")
+        XCTAssertEqual(ProjectNormalizer.fromDirectoryPath("/tmp/plain-scratch/nested"), "general")
+        XCTAssertEqual(ProjectNormalizer.fromDirectoryPath("/var/folders/ab/cd1234/T/plain-scratch/nested"), "general")
+        if tmpRoot.path.hasPrefix("/var/folders/") || tmpRoot.path.hasPrefix("/private/var/folders/") || tmpRoot.path.hasPrefix("/tmp/") || tmpRoot.path.hasPrefix("/private/tmp/") {
+            XCTAssertEqual(ProjectNormalizer.fromDirectoryPath(plainTempSub.path), "general")
+        }
 
         let gitRepo = tmpRoot.appendingPathComponent("aurora-engine", isDirectory: true)
         let gitSubdir = gitRepo.appendingPathComponent("Sources/Core", isDirectory: true)
@@ -471,7 +526,7 @@ final class UsageEngineTests: XCTestCase {
 
         // Ephemeral Antigravity swarm worktree URIs should fall back to parent resolution instead of creating fake swarm-* projects
         XCTAssertEqual(
-            ProjectNormalizer.fromDirectoryPath("/Users/alice/.gemini/antigravity/worktrees/34619cd6-0943-4b40-ba5f-d5f788ef4d99/swarm-kit-network-crypto-9c7a04e3"),
+            ProjectNormalizer.fromDirectoryPath("/Users/alice/.gemini/antigravity/worktrees/00000000-0000-4000-8000-000000000001/swarm-kit-network-crypto-9c7a04e3"),
             "general"
         )
 
@@ -540,7 +595,8 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let today = LocalDateFormatting.dayAndHour(from: Date())
+        let now = Self.fixedNow
+        let today = LocalDateFormatting.dayAndHour(from: now)
         let cursor1 = FileCursor(path: "/tmp/stream.jsonl", inode: 10, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 10)
         let cursor2 = FileCursor(path: "/tmp/stream.jsonl", inode: 10, byteOffset: 220, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 20)
 
@@ -620,7 +676,8 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let today = LocalDateFormatting.dayAndHour(from: Date())
+        let now = Self.fixedNow
+        let today = LocalDateFormatting.dayAndHour(from: now)
         let uuid = "12345678-1234-1234-1234-123456789abc"
         let cursor = FileCursor(path: "/tmp/\(uuid).db", inode: 7, byteOffset: 0, lastStepIdx: 1, lastGenIdx: 1, mtimeNs: 100)
 
@@ -664,7 +721,7 @@ final class UsageEngineTests: XCTestCase {
         XCTAssertEqual(movedCount, 1)
 
         // Snapshot reflects zero leftover "general" and exact totals on "match-engine"
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle)
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
         XCTAssertNil(snap.projects.first(where: { $0.project == "general" }))
         let target = try XCTUnwrap(snap.projects.first(where: { $0.project == "match-engine" }))
         XCTAssertEqual(target.costUSD, 0.70, accuracy: 0.0001)
@@ -696,7 +753,7 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let today = LocalDateFormatting.dayAndHour(from: Date()).day
+        let today = LocalDateFormatting.dayAndHour(from: Self.fixedNow).day
         let cursor = FileCursor(path: "/tmp/crosshour.jsonl", inode: 11, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 11)
 
         let chunkHour10 = UsageRecord(
@@ -769,8 +826,9 @@ final class UsageEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let store = try RollupStore(dbURL: tmp)
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
         func dayKey(_ offsetDays: Int) -> String {
             let d = cal.date(byAdding: .day, value: offsetDays, to: todayStart) ?? todayStart
             return LocalDateFormatting.dayAndHour(from: d).day
@@ -821,7 +879,7 @@ final class UsageEngineTests: XCTestCase {
         ]
         try store.saveBatch(records: records, cursor: cursor)
 
-        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle)
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
         let analytics = snap.analytics
 
         // 1. Hourly rhythm (24 buckets) & peakHour (hour 14 has $4.00 vs hour 21 $2.00)
@@ -895,7 +953,7 @@ final class UsageEngineTests: XCTestCase {
         XCTAssertEqual(opusStat.cacheHitRate, 0.60, accuracy: 0.0001)
 
         // 8. fetchProjectDetail(project:rangeDays:provider:)
-        let detail = store.fetchProjectDetail(project: "milkit", rangeDays: 7, provider: .all)
+        let detail = store.fetchProjectDetail(project: "milkit", rangeDays: 7, provider: .all, now: now)
         XCTAssertEqual(detail.project, "milkit")
         XCTAssertEqual(detail.totalCostUSD, 4.0, accuracy: 0.0001)
         XCTAssertEqual(detail.turns, 2)
@@ -911,7 +969,7 @@ final class UsageEngineTests: XCTestCase {
         XCTAssertEqual(detail.topModels.map(\.model), ["claude-opus-4-7", "gpt-5.3-codex"])
 
         // Provider filter isolation in fetchProjectDetail
-        let claudeOnly = store.fetchProjectDetail(project: "milkit", rangeDays: 7, provider: .claude)
+        let claudeOnly = store.fetchProjectDetail(project: "milkit", rangeDays: 7, provider: .claude, now: now)
         XCTAssertEqual(claudeOnly.totalCostUSD, 3.0, accuracy: 0.0001)
         XCTAssertEqual(claudeOnly.codexCostUSD, 0.0, accuracy: 0.0001)
         XCTAssertEqual(claudeOnly.turns, 1)
@@ -1052,5 +1110,1183 @@ final class UsageEngineTests: XCTestCase {
         XCTAssertEqual(plus0100.timeIntervalSince1970, zulu.timeIntervalSince1970, accuracy: 0.001)
         XCTAssertEqual(minus0530.timeIntervalSince1970, zulu.timeIntervalSince1970, accuracy: 0.001)
         XCTAssertEqual(fracPlus0100.timeIntervalSince1970, zulu.timeIntervalSince1970 + 0.250, accuracy: 0.002)
+    }
+
+    // MARK: - Protobuf Test Encoding Helpers
+
+    private static func pbVarint(_ value: UInt64) -> [UInt8] {
+        var v = value
+        var out: [UInt8] = []
+        repeat {
+            var byte = UInt8(v & 0x7F)
+            v >>= 7
+            if v != 0 { byte |= 0x80 }
+            out.append(byte)
+        } while v != 0
+        return out
+    }
+
+    private static func pbVarintField(_ number: Int, _ value: UInt64) -> [UInt8] {
+        pbVarint(UInt64(number << 3)) + pbVarint(value)
+    }
+
+    private static func pbBytesField(_ number: Int, _ bytes: [UInt8]) -> [UInt8] {
+        pbVarint(UInt64((number << 3) | 2)) + pbVarint(UInt64(bytes.count)) + bytes
+    }
+
+    private static func pbStringField(_ number: Int, _ string: String) -> [UInt8] {
+        pbBytesField(number, Array(string.utf8))
+    }
+
+    private static func makeAgyUsageBlob(
+        modelEnum: UInt64 = 1001,
+        input: UInt64,
+        output: UInt64,
+        responseId: String
+    ) -> [UInt8] {
+        pbVarintField(1, modelEnum)
+            + pbVarintField(2, input)
+            + pbVarintField(3, output)
+            + pbStringField(7, responseId)
+    }
+
+    private static func makeAgyGenMetadataBlob(
+        modelEnum: UInt64 = 1001,
+        modelSlug: String = "gemini-3-pro",
+        usage: [UInt8]?
+    ) -> Data {
+        var inner = pbVarintField(3, modelEnum) + pbStringField(19, modelSlug)
+        if let usage {
+            inner += pbBytesField(4, usage)
+        }
+        return Data(pbBytesField(1, inner))
+    }
+
+    private static func makeAgyStepMetadataBlob(
+        epochSec: UInt64,
+        modelEnum: UInt64 = 1001,
+        usage: [UInt8]?
+    ) -> Data {
+        var out = pbBytesField(1, pbVarintField(1, epochSec)) + pbVarintField(11, modelEnum)
+        if let usage {
+            out += pbBytesField(9, usage)
+        }
+        return Data(out)
+    }
+
+    // MARK: - RollupStore Regression Suite
+
+    func testRollupStoreV1ToV3SchemaMigrationAndIdempotentReopen() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-v1-mig-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        // Seed raw v1.0.0 schema (user_version = 0, 7-column dedupe_state without day/hour/project/session_id)
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        let v1SQL = """
+        PRAGMA user_version = 0;
+        CREATE TABLE file_cursors (
+            path TEXT PRIMARY KEY,
+            inode INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            last_step_idx INTEGER NOT NULL,
+            last_gen_idx INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL
+        );
+        CREATE TABLE dedupe_state (
+            dedupe_key TEXT PRIMARY KEY,
+            input_tok INTEGER NOT NULL,
+            output_tok INTEGER NOT NULL,
+            cache_read INTEGER NOT NULL,
+            cache_create INTEGER NOT NULL,
+            cost_usd REAL NOT NULL,
+            cache_saved REAL NOT NULL
+        );
+        CREATE TABLE hourly_cube (
+            day TEXT NOT NULL,
+            hour INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            source TEXT NOT NULL,
+            model TEXT NOT NULL,
+            project TEXT NOT NULL,
+            input_tok INTEGER NOT NULL,
+            output_tok INTEGER NOT NULL,
+            cache_read INTEGER NOT NULL,
+            cache_create INTEGER NOT NULL,
+            cost_usd REAL NOT NULL,
+            cache_saved REAL NOT NULL,
+            is_estimated INTEGER NOT NULL,
+            turns INTEGER NOT NULL,
+            PRIMARY KEY (day, hour, provider, source, model, project)
+        );
+        CREATE TABLE day_sessions (
+            day TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            project TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            PRIMARY KEY (day, provider, project, session_id)
+        );
+        INSERT INTO dedupe_state VALUES ('legacy-key', 100, 50, 0, 0, 0.5, 0.0);
+        INSERT INTO hourly_cube VALUES ('2026-11-26', 10, 'claude', 'claude-code', 'claude-opus-4-7', 'legacy', 100, 50, 0, 0, 0.5, 0.0, 0, 1);
+        """
+        XCTAssertEqual(sqlite3_exec(rawDB, v1SQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        // Open with RollupStore -> clean atomic upgrade to v3
+        do {
+            let store = try RollupStore(dbURL: tmp)
+            let snapAfterMig = store.buildSnapshot(providerFilter: .all, rangeDays: 30, quotas: [], ingestion: .idle, now: Self.fixedNow)
+            XCTAssertTrue(snapAfterMig.projects.isEmpty, "v1->v3 migration must drop stale legacy rows for clean re-index")
+
+            let today = LocalDateFormatting.dayAndHour(from: Self.fixedNow)
+            let rec = UsageRecord(
+                dedupeKey: "v3-key-1", day: today.day, hour: today.hour,
+                provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+                project: "milkit", sessionId: "cc:v3-s1",
+                inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 0.75, cacheSavedUSD: 0, isEstimated: false
+            )
+            let cur = FileCursor(path: "/tmp/v3.jsonl", inode: 1, byteOffset: 64, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+            try store.saveBatch(records: [rec], cursor: cur)
+        }
+
+        // Verify PRAGMA user_version == 3, new columns, and required indexes directly
+        var checkDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &checkDB, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(checkDB) }
+
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA user_version;", -1, &stmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 3)
+        sqlite3_finalize(stmt)
+
+        var cols = Set<String>()
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA table_info(dedupe_state);", -1, &stmt, nil), SQLITE_OK)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 1) { cols.insert(String(cString: c)) }
+        }
+        sqlite3_finalize(stmt)
+        for expected in ["day", "hour", "provider", "source", "model", "project", "session_id"] {
+            XCTAssertTrue(cols.contains(expected), "Missing v3 column \(expected) on dedupe_state")
+        }
+
+        var indexes = Set<String>()
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "SELECT name FROM sqlite_master WHERE type='index';", -1, &stmt, nil), SQLITE_OK)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { indexes.insert(String(cString: c)) }
+        }
+        sqlite3_finalize(stmt)
+        for idx in ["idx_cube_day", "idx_cube_provider_day", "idx_cube_project_day", "idx_dedupe_project_session", "idx_sessions_day", "idx_sessions_project_day", "idx_sessions_session_id"] {
+            XCTAssertTrue(indexes.contains(idx), "Missing v3 index \(idx)")
+        }
+
+        // Idempotent re-open preserves v3 data
+        let reopened = try RollupStore(dbURL: tmp)
+        let snap2 = reopened.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: Self.fixedNow)
+        XCTAssertEqual(snap2.today.costUSD, 0.75, accuracy: 0.0001)
+    }
+
+    func testRollupStoreResetAllRollbackRecoveryAfterInducedError() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-reset-rollback-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let today = LocalDateFormatting.dayAndHour(from: Self.fixedNow)
+        let r1 = UsageRecord(
+            dedupeKey: "rb-1", day: today.day, hour: today.hour,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:rb-1",
+            inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 0.50, cacheSavedUSD: 0, isEstimated: false
+        )
+        let c1 = FileCursor(path: "/tmp/rb1.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+        try store.saveBatch(records: [r1], cursor: c1)
+
+        // Induce mid-transaction failure on the 4th DELETE inside resetAll()
+        var helperDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &helperDB, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { if let helperDB { sqlite3_close(helperDB) } }
+        let triggerSQL = "CREATE TRIGGER block_day_sessions_delete BEFORE DELETE ON day_sessions BEGIN SELECT RAISE(ABORT, 'induced_reset_failure'); END;"
+        XCTAssertEqual(sqlite3_exec(helperDB, triggerSQL, nil, nil, nil), SQLITE_OK)
+
+        XCTAssertThrowsError(try store.resetAll())
+
+        // Drop trigger and prove transaction rolled back cleanly (data intact + connection NOT wedged)
+        XCTAssertEqual(sqlite3_exec(helperDB, "DROP TRIGGER block_day_sessions_delete;", nil, nil, nil), SQLITE_OK)
+
+        let r2 = UsageRecord(
+            dedupeKey: "rb-2", day: today.day, hour: today.hour,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:rb-2",
+            inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 0.25, cacheSavedUSD: 0, isEstimated: false
+        )
+        let c2 = FileCursor(path: "/tmp/rb2.jsonl", inode: 2, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 2)
+        XCTAssertNoThrow(try store.saveBatch(records: [r2], cursor: c2))
+
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: Self.fixedNow)
+        XCTAssertEqual(snap.today.costUSD, 0.75, accuracy: 0.0001)
+    }
+
+    func testRollupStoreSQLiteBusyLockThrowsWithoutWipingV3DB() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-busy-open-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let today = LocalDateFormatting.dayAndHour(from: Self.fixedNow)
+        do {
+            let store = try RollupStore(dbURL: tmp)
+            let rec = UsageRecord(
+                dedupeKey: "keep-1", day: today.day, hour: today.hour,
+                provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+                project: "milkit", sessionId: "cc:keep-1",
+                inputTokens: 5_000, outputTokens: 500, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 1.25, cacheSavedUSD: 0, isEstimated: false
+            )
+            try store.saveBatch(
+                records: [rec],
+                cursor: FileCursor(path: "/tmp/keep.jsonl", inode: 1, byteOffset: 50, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+            )
+        }
+
+        // Hold an exclusive write lock on a second connection so openAndMigrate hits SQLITE_BUSY
+        var lockDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &lockDB, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer {
+            if let lockDB {
+                sqlite3_exec(lockDB, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close(lockDB)
+            }
+        }
+        XCTAssertEqual(sqlite3_exec(lockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
+
+        XCTAssertThrowsError(try RollupStore(dbURL: tmp), "SQLITE_BUSY on startup must throw instead of silently wiping v3 DB")
+
+        // Release lock and verify v3 data survived completely intact
+        XCTAssertEqual(sqlite3_exec(lockDB, "ROLLBACK;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(lockDB)
+        lockDB = nil
+
+        let recovered = try RollupStore(dbURL: tmp)
+        let snap = recovered.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: Self.fixedNow)
+        XCTAssertEqual(snap.today.costUSD, 1.25, accuracy: 0.0001)
+    }
+
+    func testRollupStoreBuildSnapshotExplainQueryPlanZeroFullScans() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-eqp-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let today = LocalDateFormatting.dayAndHour(from: Self.fixedNow)
+        let rec = UsageRecord(
+            dedupeKey: "eqp-1", day: today.day, hour: 12,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:eqp-1",
+            inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 0.50, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(
+            records: [rec],
+            cursor: FileCursor(path: "/tmp/eqp.jsonl", inode: 1, byteOffset: 10, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+        )
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        func assertNoTableScan(_ name: String, sql: String) {
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "EXPLAIN QUERY PLAN " + sql, -1, &stmt, nil), SQLITE_OK, "Failed preparing \(name)")
+            defer { sqlite3_finalize(stmt) }
+            var details: [String] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 3) {
+                    details.append(String(cString: c))
+                }
+            }
+            let joined = details.joined(separator: " | ")
+            XCTAssertFalse(joined.contains("SCAN hourly_cube"), "\(name) performed full SCAN on hourly_cube: \(joined)")
+            XCTAssertFalse(joined.contains("SCAN day_sessions"), "\(name) performed full SCAN on day_sessions: \(joined)")
+            XCTAssertTrue(joined.contains("SEARCH"), "\(name) expected indexed SEARCH plan: \(joined)")
+        }
+
+        for provSuffix in ["", " AND provider = 'claude'"] {
+            let tag = provSuffix.isEmpty ? "all" : "claude"
+            assertNoTableScan("sesSQL[\(tag)]", sql: "SELECT day, COUNT(*) FROM day_sessions WHERE day >= '2026-01-01' AND day <= '2026-11-26'\(provSuffix) GROUP BY day")
+            assertNoTableScan("topProjSQL[\(tag)]", sql: "SELECT day, project, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-01-01' AND day <= '2026-11-26'\(provSuffix) GROUP BY day, +project")
+            assertNoTableScan("dailySQL[\(tag)]", sql: "SELECT day, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-01-01' AND day <= '2026-11-26'\(provSuffix) GROUP BY day")
+            assertNoTableScan("psSQL[\(tag)]", sql: "SELECT project, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix) GROUP BY +project")
+            assertNoTableScan("sparkSQL[\(tag)]", sql: "SELECT project, day, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-11-13' AND day <= '2026-11-26'\(provSuffix) GROUP BY +project, +day")
+            assertNoTableScan("projSQL[\(tag)]", sql: "SELECT project, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix) GROUP BY +project ORDER BY SUM(cost_usd) DESC LIMIT 60")
+            assertNoTableScan("modelSQL[\(tag)]", sql: "SELECT model, provider, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix) GROUP BY model, provider ORDER BY SUM(cost_usd) DESC LIMIT 40")
+            assertNoTableScan("rhythmSQL[\(tag)]", sql: "SELECT day, hour, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix) GROUP BY day, hour")
+            assertNoTableScan("curTotalsSQL[\(tag)]", sql: "SELECT SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix)")
+            assertNoTableScan("curSesSQL[\(tag)]", sql: "SELECT COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= '2026-10-28' AND day <= '2026-11-26'\(provSuffix)")
+        }
+        assertNoTableScan("lastActiveSQL", sql: "SELECT day FROM hourly_cube WHERE provider = 'claude' AND day <= '2026-11-26' AND (cost_usd > 0 OR (input_tok + output_tok + cache_read + cache_create) > 0) ORDER BY day DESC LIMIT 1")
+        assertNoTableScan("provSesSQL", sql: "SELECT provider, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= '2026-10-28' AND day <= '2026-11-26' GROUP BY +provider")
+        assertNoTableScan("provRangeSQL", sql: "SELECT provider, SUM(cost_usd) FROM hourly_cube WHERE day >= '2026-10-28' AND day <= '2026-11-26' GROUP BY +provider")
+    }
+
+    func testRollupStoreOutputRatioFutureDateProjectDetailOver365AndGregorian() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-edge-store-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+        func dayKey(_ offset: Int) -> String {
+            let d = cal.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
+            return LocalDateFormatting.dayAndHour(from: d).day
+        }
+
+        let todayKey = dayKey(0)
+        let tomorrowKey = dayKey(1)
+        let old400Key = dayKey(-400)
+        let cur = FileCursor(path: "/tmp/edge.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+
+        // 1. 100%-cached Codex turn (inputTokens == 0, cacheRead == 500_000, output == 20_000) -> ratio = 0.04 (never 20000x!)
+        let cachedTurn = UsageRecord(
+            dedupeKey: "cached-1", day: todayKey, hour: 10,
+            provider: ProviderKind.codex.rawValue, source: "codex-cli",
+            model: "gpt-5.3-codex", project: "milkit", sessionId: "codex:c1",
+            inputTokens: 0, outputTokens: 20_000, cacheReadTokens: 500_000, cacheCreateTokens: 0,
+            costUSD: 2.0, cacheSavedUSD: 0.5, isEstimated: false
+        )
+        // 2. Future-dated row (tomorrow) must be excluded from current-range queries
+        let futureTurn = UsageRecord(
+            dedupeKey: "future-1", day: tomorrowKey, hour: 10,
+            provider: ProviderKind.claude.rawValue, source: "claude-code",
+            model: "claude-opus-4-7", project: "milkit", sessionId: "cc:future",
+            inputTokens: 100_000, outputTokens: 50_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 99.0, cacheSavedUSD: 0.0, isEstimated: false
+        )
+        // 3. Row 400 days ago for fetchProjectDetail(rangeDays: 500)
+        let oldTurn = UsageRecord(
+            dedupeKey: "old-400", day: old400Key, hour: 8,
+            provider: ProviderKind.claude.rawValue, source: "claude-code",
+            model: "claude-opus-4-7", project: "milkit", sessionId: "cc:old400",
+            inputTokens: 10_000, outputTokens: 5_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 3.0, cacheSavedUSD: 0.0, isEstimated: false
+        )
+        try store.saveBatch(records: [cachedTurn, futureTurn, oldTurn], cursor: cur)
+
+        let snap = store.buildSnapshot(providerFilter: .all, rangeDays: 7, quotas: [], ingestion: .idle, now: now)
+        XCTAssertTrue(snap.analytics.efficiency.outputToInputRatio.isFinite)
+        XCTAssertEqual(snap.analytics.efficiency.outputToInputRatio, 20_000.0 / 500_000.0, accuracy: 0.0001)
+        XCTAssertEqual(snap.today.day, todayKey)
+        XCTAssertEqual(snap.today.costUSD, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(snap.projects.first?.costUSD ?? -1, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(snap.projects.first?.lastActiveDay, todayKey)
+        XCTAssertNotEqual(snap.analytics.providerSummaries.first(where: { $0.provider == .claude })?.lastActiveDay, tomorrowKey)
+        XCTAssertEqual(snap.analytics.providerSummaries.first(where: { $0.provider == .claude })?.lastActiveDay, old400Key)
+
+        // Gregorian weekday consistency
+        let expectedWeekday = (cal.component(.weekday, from: todayStart) + 5) % 7
+        XCTAssertEqual(snap.analytics.peakWeekday, expectedWeekday)
+
+        // fetchProjectDetail(rangeDays: >365) preserves newest 365 days ending today while summing full 500d window
+        let detail500 = store.fetchProjectDetail(project: "milkit", rangeDays: 500, provider: .all, now: now)
+        XCTAssertEqual(detail500.totalCostUSD, 5.0, accuracy: 0.0001) // $2 today + $3 at -400d (excludes $99 tomorrow)
+        XCTAssertEqual(detail500.dailySeries.count, 365)
+        XCTAssertEqual(detail500.dailySeries.last?.dayKey, todayKey)
+        XCTAssertEqual(detail500.dailySeries.last?.costUSD ?? -1, 2.0, accuracy: 0.0001)
+    }
+
+    func testRollupStoreReattributeAndShouldMigrateProjectInvariants() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-inv-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let cal = Self.localGregorianCalendar
+        let d0 = LocalDateFormatting.dayAndHour(from: Self.fixedNow).day
+        let d1 = LocalDateFormatting.dayAndHour(from: cal.date(byAdding: .day, value: -1, to: Self.fixedNow)!).day
+        let cur = FileCursor(path: "/tmp/inv.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+
+        let sessA = "aaaaaaaa-1111-2222-3333-444444444444"
+        let sessB = "bbbbbbbb-1111-2222-3333-444444444444"
+
+        let initial: [UsageRecord] = [
+            // Session A in general across 2 days & 2 models
+            UsageRecord(
+                dedupeKey: "agy:a1", day: d0, hour: 10,
+                provider: "antigravity", source: "agy-default", model: "gemini-3-pro",
+                project: "general", sessionId: "agy:\(sessA)",
+                inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000, cacheCreateTokens: 1_000,
+                costUSD: 0.40, cacheSavedUSD: 0.05, isEstimated: false
+            ),
+            UsageRecord(
+                dedupeKey: "agy:a2", day: d1, hour: 15,
+                provider: "antigravity", source: "agy-default", model: "gemini-3-flash",
+                project: "general", sessionId: "agy:\(sessA)",
+                inputTokens: 8_000, outputTokens: 1_500, cacheReadTokens: 2_000, cacheCreateTokens: 0,
+                costUSD: 0.15, cacheSavedUSD: 0.02, isEstimated: false
+            ),
+            // Session B shares exact same (d0, 10, gemini-3-pro) "general" bucket and stays "general"
+            UsageRecord(
+                dedupeKey: "agy:b1", day: d0, hour: 10,
+                provider: "antigravity", source: "agy-default", model: "gemini-3-pro",
+                project: "general", sessionId: "agy:\(sessB)",
+                inputTokens: 4_000, outputTokens: 800, cacheReadTokens: 1_000, cacheCreateTokens: 500,
+                costUSD: 0.20, cacheSavedUSD: 0.01, isEstimated: false
+            ),
+            // Same-key streaming record starting as "general" (will migrate via shouldMigrateProject)
+            UsageRecord(
+                dedupeKey: "cc:mig:1", day: d0, hour: 11,
+                provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+                project: "general", sessionId: "cc:mig-s1",
+                inputTokens: 2_000, outputTokens: 100, cacheReadTokens: 3_000, cacheCreateTokens: 200,
+                costUSD: 0.05, cacheSavedUSD: 0.01, isEstimated: false
+            )
+        ]
+        try store.saveBatch(records: initial, cursor: cur)
+
+        // 1. Same-key streaming migration from "general" -> "aurora-app"
+        let migratedTurn = UsageRecord(
+            dedupeKey: "cc:mig:1", day: d0, hour: 11,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "aurora-app", sessionId: "cc:mig-s1",
+            inputTokens: 2_000, outputTokens: 350, cacheReadTokens: 3_000, cacheCreateTokens: 200,
+            costUSD: 0.12, cacheSavedUSD: 0.01, isEstimated: false
+        )
+        try store.saveBatch(records: [migratedTurn], cursor: cur)
+
+        // 2. Reattribute Session A only ("general" -> "nebula-api"), leaving Session B in "general"
+        let moved = try store.reattributeGeneralSessions([sessA: "nebula-api"])
+        XCTAssertEqual(moved, 1)
+
+        // 3. Subsequent streaming update for Session A after reattribution
+        let postReattr = UsageRecord(
+            dedupeKey: "agy:a1", day: d0, hour: 10,
+            provider: "antigravity", source: "agy-default", model: "gemini-3-pro",
+            project: "nebula-api", sessionId: "agy:\(sessA)",
+            inputTokens: 10_000, outputTokens: 3_000, cacheReadTokens: 5_000, cacheCreateTokens: 1_000,
+            costUSD: 0.55, cacheSavedUSD: 0.05, isEstimated: false
+        )
+        try store.saveBatch(records: [postReattr], cursor: cur)
+
+        // Assert strict SUM(hourly_cube) == SUM(dedupe_state) globally and per project
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(tmp.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        struct Totals {
+            var inTok: Int64, outTok: Int64, cr: Int64, cc: Int64, cost: Double, saved: Double, turns: Int64
+        }
+        func fetchTotals(_ sql: String) -> Totals {
+            var s: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &s, nil), SQLITE_OK)
+            defer { sqlite3_finalize(s) }
+            XCTAssertEqual(sqlite3_step(s), SQLITE_ROW)
+            return Totals(
+                inTok: sqlite3_column_int64(s, 0),
+                outTok: sqlite3_column_int64(s, 1),
+                cr: sqlite3_column_int64(s, 2),
+                cc: sqlite3_column_int64(s, 3),
+                cost: sqlite3_column_double(s, 4),
+                saved: sqlite3_column_double(s, 5),
+                turns: sqlite3_column_int64(s, 6)
+            )
+        }
+
+        for projClause in ["", " WHERE project = 'nebula-api'", " WHERE project = 'general'", " WHERE project = 'aurora-app'"] {
+            let cube = fetchTotals("SELECT COALESCE(SUM(input_tok),0), COALESCE(SUM(output_tok),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_create),0), COALESCE(SUM(cost_usd),0), COALESCE(SUM(cache_saved),0), COALESCE(SUM(turns),0) FROM hourly_cube\(projClause)")
+            let dedupe = fetchTotals("SELECT COALESCE(SUM(input_tok),0), COALESCE(SUM(output_tok),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_create),0), COALESCE(SUM(cost_usd),0), COALESCE(SUM(cache_saved),0), COUNT(*) FROM dedupe_state\(projClause)")
+            XCTAssertEqual(cube.inTok, dedupe.inTok, "input_tok mismatch\(projClause)")
+            XCTAssertEqual(cube.outTok, dedupe.outTok, "output_tok mismatch\(projClause)")
+            XCTAssertEqual(cube.cr, dedupe.cr, "cache_read mismatch\(projClause)")
+            XCTAssertEqual(cube.cc, dedupe.cc, "cache_create mismatch\(projClause)")
+            XCTAssertEqual(cube.cost, dedupe.cost, accuracy: 0.0001, "cost mismatch\(projClause)")
+            XCTAssertEqual(cube.saved, dedupe.saved, accuracy: 0.0001, "saved mismatch\(projClause)")
+            XCTAssertEqual(cube.turns, dedupe.turns, "turns mismatch\(projClause)")
+        }
+    }
+
+    // MARK: - UsageEngine, FSEventsWatcher, SoundEngine & AppState Regression Suite
+
+    func testUsageEngineOutOfOrderUpdateQueryAndExplicitDayBreakdown() async throws {
+        try await withClearedQuotaEnvAsync {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-eng-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let dbURL = tmpDir.appendingPathComponent("usage.sqlite")
+            // Seed on yesterday so 7D/30D snapshots and dayBreakdown are 100% immune to midnight rollovers
+            let cal = Self.localGregorianCalendar
+            let seedDate = cal.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+            let seedDay = LocalDateFormatting.dayAndHour(from: seedDate)
+            do {
+                let seedStore = try RollupStore(dbURL: dbURL)
+                let cur = FileCursor(path: "/tmp/eng-seed.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+                let claudeRec = UsageRecord(
+                    dedupeKey: "eng-cc-1", day: seedDay.day, hour: 12,
+                    provider: ProviderKind.claude.rawValue, source: "claude-code",
+                    model: "claude-opus-4-7", project: "alpha-proj", sessionId: "cc:e1",
+                    inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+                    costUSD: 3.0, cacheSavedUSD: 0, isEstimated: false
+                )
+                let codexRec = UsageRecord(
+                    dedupeKey: "eng-cx-1", day: seedDay.day, hour: 12,
+                    provider: ProviderKind.codex.rawValue, source: "codex-cli",
+                    model: "gpt-5.3-codex", project: "beta-proj", sessionId: "codex:e2",
+                    inputTokens: 5_000, outputTokens: 500, cacheReadTokens: 0, cacheCreateTokens: 0,
+                    costUSD: 1.0, cacheSavedUSD: 0, isEstimated: false
+                )
+                try seedStore.saveBatch(records: [claudeRec, codexRec], cursor: cur)
+            }
+
+            let engine = try UsageEngine(home: tmpDir, dbURL: dbURL)
+
+            // Newer generation (2 -> .codex) lands first
+            let res2 = await engine.updateQuery(provider: .codex, rangeDays: 7, generation: 2)
+            let unwrapped2 = try XCTUnwrap(res2)
+            XCTAssertEqual(unwrapped2.sequence, 1)
+            XCTAssertEqual(unwrapped2.snapshot.projects.map(\.project), ["beta-proj"])
+            XCTAssertEqual(unwrapped2.snapshot.projects.first?.costUSD ?? -1, 1.0, accuracy: 0.0001)
+
+            // Stale out-of-order generation (1 -> .claude) MUST be rejected and NOT overwrite engine filter
+            let stale1 = await engine.updateQuery(provider: .claude, rangeDays: 30, generation: 1)
+            XCTAssertNil(stale1)
+
+            let targetDay = try XCTUnwrap(unwrapped2.snapshot.dailySeries.first(where: { $0.day == seedDay.day }))
+
+            // Default dayBreakdown must still reflect .codex (not reverted to .claude)
+            let defaultDay = await engine.dayBreakdown(for: targetDay)
+            XCTAssertEqual(defaultDay.projects.map(\.project), ["beta-proj"])
+
+            // Explicit provider parameter isolates breakdown without mutating engine filter
+            let explicitClaude = await engine.dayBreakdown(for: targetDay, provider: .claude)
+            XCTAssertEqual(explicitClaude.projects.map(\.project), ["alpha-proj"])
+
+            let stillCodex = await engine.dayBreakdown(for: targetDay)
+            XCTAssertEqual(stillCodex.projects.map(\.project), ["beta-proj"])
+
+            // Generation 3 advances monotonic sequence
+            let res3Raw = await engine.updateQuery(provider: .all, rangeDays: 30, generation: 3)
+            let res3 = try XCTUnwrap(res3Raw)
+            XCTAssertGreaterThan(res3.sequence, unwrapped2.sequence)
+            XCTAssertEqual(res3.snapshot.projects.reduce(0.0) { $0 + $1.costUSD }, 4.0, accuracy: 0.0001)
+        }
+    }
+
+    func testFSEventsWatcherRepeatedStartStopAndDeinitSafety() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-fsevents-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        for i in 0..<3 {
+            var watcher: FSEventsWatcher? = FSEventsWatcher(paths: [tmpDir.path], latency: 0.02) { _ in }
+            watcher?.start()
+            watcher?.start() // repeated start must stop prior stream cleanly
+            try "ping-\(i)".write(to: tmpDir.appendingPathComponent("f\(i).jsonl"), atomically: true, encoding: .utf8)
+            watcher?.stop()
+            watcher?.stop() // idempotent stop
+            watcher?.start()
+            watcher = nil // deinit must drain queue safely with zero UAF/deadlock
+        }
+    }
+
+    @MainActor
+    func testSoundEngineNaNVolumeClampAndPlaybackGating() {
+        let engine = SoundEngine.shared
+        let origEnabled = engine.isEnabled
+        let origVolume = engine.volume
+        defer {
+            engine.isEnabled = origEnabled
+            engine.volume = origVolume
+        }
+
+        // Use high synthetic timestamp base so tests never collide with real clock
+        let t0: CFAbsoluteTime = 2_000_000_000.0
+
+        // Non-finite and near-zero volumes must never clamp NaN to 1.0
+        engine.isEnabled = true
+        for badVol in [Float.nan, Float.infinity, -Float.infinity, -0.5, 0.0, 0.001] {
+            engine.volume = badVol
+            XCTAssertNil(engine.evaluatePlayback(.click, now: t0, bypassRateLimit: true, ignoreMute: true))
+        }
+
+        // Clamping above 1.0
+        engine.volume = 2.5
+        XCTAssertEqual(engine.evaluatePlayback(.click, now: t0, bypassRateLimit: true, ignoreMute: false) ?? -1, 1.0, accuracy: 0.0001)
+
+        // Mute gating: bypassRateLimit does NOT bypass mute unless ignoreMute is true
+        engine.isEnabled = false
+        engine.volume = 0.5
+        XCTAssertNil(engine.evaluatePlayback(.liveChime, now: t0 + 100, bypassRateLimit: true, ignoreMute: false))
+        XCTAssertEqual(engine.evaluatePlayback(.liveChime, now: t0 + 100, bypassRateLimit: true, ignoreMute: true) ?? -1, 0.5, accuracy: 0.0001)
+
+        // Rate-limit gating when enabled
+        engine.isEnabled = true
+        let first = engine.evaluatePlayback(.hoverTick, now: t0 + 200, bypassRateLimit: false, ignoreMute: false)
+        XCTAssertEqual(first ?? -1, 0.5, accuracy: 0.0001)
+        let rateLimited = engine.evaluatePlayback(.hoverTick, now: t0 + 200.005, bypassRateLimit: false, ignoreMute: false)
+        XCTAssertNil(rateLimited)
+        let bypassed = engine.evaluatePlayback(.hoverTick, now: t0 + 200.005, bypassRateLimit: true, ignoreMute: false)
+        XCTAssertEqual(bypassed ?? -1, 0.5, accuracy: 0.0001)
+
+        // Headless test-host play() remains silent no-op
+        engine.play(.liveChime, bypassRateLimit: true, ignoreMute: true)
+    }
+
+    @MainActor
+    func testAppStateSpendPreviewAndSelectProjectClearsStaleDetail() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-appstate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dbURL = tmpDir.appendingPathComponent("usage.sqlite")
+        let cal = Self.localGregorianCalendar
+        let seedDate = cal.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        let seedDay = LocalDateFormatting.dayAndHour(from: seedDate)
+        do {
+            let store = try RollupStore(dbURL: dbURL)
+            let cur = FileCursor(path: "/tmp/appstate.jsonl", inode: 1, byteOffset: 100, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: 1)
+            let rA = UsageRecord(
+                dedupeKey: "as-a", day: seedDay.day, hour: 12,
+                provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+                project: "alpha-app", sessionId: "cc:a",
+                inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 2.0, cacheSavedUSD: 0, isEstimated: false
+            )
+            let rB = UsageRecord(
+                dedupeKey: "as-b", day: seedDay.day, hour: 12,
+                provider: "codex", source: "codex-cli", model: "gpt-5.3-codex",
+                project: "beta-app", sessionId: "codex:b",
+                inputTokens: 2_000, outputTokens: 400, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 5.0, cacheSavedUSD: 0, isEstimated: false
+            )
+            try store.saveBatch(records: [rA, rB], cursor: cur)
+        }
+
+        let state = AppState()
+        let engine = try UsageEngine(home: tmpDir, dbURL: dbURL)
+        state.attachEngineForTesting(engine)
+
+        // Real spend delta must survive triggerSpendPreview() unclobbered
+        let realDelta = SpendDeltaEvent(
+            costUSD: 0.45,
+            tokens: 12_000,
+            cacheSavedUSD: 0.10,
+            turns: 1,
+            byProvider: [.claude: 0.45],
+            byProject: ["alpha-app": 0.45],
+            topProvider: .claude,
+            topProject: "alpha-app",
+            topModel: "claude-opus-4-7",
+            isPreview: false
+        )
+        let nilProjDelta = SpendDeltaEvent(costUSD: 0.05, topProvider: .codex, topProject: nil, isPreview: false)
+        state.recentSpendDeltas = [realDelta, nilProjDelta]
+        state.lastSpendDelta = realDelta
+        state.spendEventID = realDelta.id
+        XCTAssertEqual(state.lastActiveProject, "alpha-app", "lastActiveProject must skip empty/nil topProject entries")
+
+        state.triggerSpendPreview()
+        XCTAssertEqual(state.lastSpendDelta?.id, realDelta.id)
+        XCTAssertEqual(state.lastSpendDelta?.isPreview, false)
+        XCTAssertEqual(state.lastSpendPreview?.isPreview, true)
+        XCTAssertEqual(state.activeSpendReaction?.id, state.lastSpendPreview?.id)
+
+        // selectProject loads alpha-app, then immediately clears stale detail when switching to beta-app
+        state.selectProject("alpha-app")
+        for _ in 0..<50 where state.selectedProjectDetail == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(state.selectedProjectDetail?.project, "alpha-app")
+        XCTAssertEqual(state.selectedProjectDetail?.totalCostUSD ?? -1, 2.0, accuracy: 0.0001)
+
+        state.selectProject("beta-app")
+        XCTAssertEqual(state.selectedProject, "beta-app")
+        XCTAssertNil(state.selectedProjectDetail, "Switching projects must clear stale detail synchronously")
+        XCTAssertTrue(state.isLoadingProjectDetail)
+
+        for _ in 0..<50 where state.isLoadingProjectDetail {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(state.selectedProjectDetail?.project, "beta-app")
+        XCTAssertEqual(state.selectedProjectDetail?.totalCostUSD ?? -1, 5.0, accuracy: 0.0001)
+    }
+
+    // MARK: - Parsers, Pricing, Protobuf, Quota & Models Regression Suite
+
+    func testAntigravityDBParserSQLiteBusyStreamingGenMetadataAndNon3TerminalSteps() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-agy-db-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let convUUID = "11111111-2222-3333-4444-555555555555"
+        let dbURL = tmpDir.appendingPathComponent("\(convUUID).db")
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+
+        let schema = """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL, metadata BLOB);
+        """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+
+        func insertBlob(_ sql: String, idx: Int64, status: Int32? = nil, data: Data) {
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, idx)
+            let blobIdx: Int32
+            if let status {
+                sqlite3_bind_int(stmt, 2, status)
+                blobIdx = 3
+            } else {
+                blobIdx = 2
+            }
+            data.withUnsafeBytes { raw in
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_blob(stmt, blobIdx, raw.baseAddress, Int32(raw.count), transient)
+            }
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+
+        let epoch: UInt64 = 1_795_694_400
+        // gen_metadata: idx 0 has streaming usage (100 out), idx 1 is empty/in-progress (no usage)
+        let gen0Initial = Self.makeAgyGenMetadataBlob(
+            usage: Self.makeAgyUsageBlob(input: 1_000, output: 100, responseId: "resp-gen-0")
+        )
+        let gen1Empty = Self.makeAgyGenMetadataBlob(usage: nil)
+        insertBlob("INSERT OR REPLACE INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 0, data: gen0Initial)
+        insertBlob("INSERT OR REPLACE INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 1, data: gen1Empty)
+
+        // steps: sparse idx 2 with non-3 terminal status (4 = cancelled/error), idx 5 status 3 with usage,
+        //        idx 6 status 2 (still running), idx 7 status 3
+        insertBlob("INSERT OR REPLACE INTO steps(idx, status, metadata) VALUES (?, ?, ?)", idx: 2, status: 4, data: Self.makeAgyStepMetadataBlob(epochSec: epoch, usage: nil))
+        insertBlob("INSERT OR REPLACE INTO steps(idx, status, metadata) VALUES (?, ?, ?)", idx: 5, status: 3, data: Self.makeAgyStepMetadataBlob(epochSec: epoch, usage: Self.makeAgyUsageBlob(input: 2_000, output: 300, responseId: "resp-step-5")))
+        insertBlob("INSERT OR REPLACE INTO steps(idx, status, metadata) VALUES (?, ?, ?)", idx: 6, status: 2, data: Self.makeAgyStepMetadataBlob(epochSec: epoch, usage: nil))
+        insertBlob("INSERT OR REPLACE INTO steps(idx, status, metadata) VALUES (?, ?, ?)", idx: 7, status: 3, data: Self.makeAgyStepMetadataBlob(epochSec: epoch, usage: nil))
+
+        // 1. SQLITE_BUSY (active WAL with -shm + exclusive writer lock) returns nil without advancing mtimeNs
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE steps SET status = status WHERE idx = 2;", nil, nil, nil), SQLITE_OK)
+        let busyRes = AntigravityDBParser.parseIncremental(
+            dbURL: dbURL,
+            sourceName: "agy-default",
+            projectMap: [convUUID: "milkit"],
+            existingCursor: nil
+        )
+        XCTAssertNil(busyRes, "SQLITE_BUSY must return nil so caller never advances mtimeNs")
+        XCTAssertEqual(sqlite3_exec(db, "ROLLBACK; PRAGMA locking_mode = NORMAL; SELECT 1 FROM steps LIMIT 1;", nil, nil, nil), SQLITE_OK)
+
+        // 2. Initial parse succeeds: maxGenIdx == 0 (did not skip empty idx 1), maxFinalStep == 5 (crossed status 4 & gap, stopped before status 2)
+        let p1 = try XCTUnwrap(AntigravityDBParser.parseIncremental(
+            dbURL: dbURL,
+            sourceName: "agy-default",
+            projectMap: [convUUID: "milkit"],
+            existingCursor: nil
+        ))
+        XCTAssertEqual(p1.cursor.lastGenIdx, 0)
+        XCTAssertEqual(p1.cursor.lastStepIdx, 5)
+        XCTAssertEqual(p1.records.count, 2) // resp-step-5 + resp-gen-0
+
+        // 3. Stream update to gen_metadata idx 0 (output 100 -> 250), populate idx 1, and finalize step idx 6 (status 2 -> 3)
+        let gen0Updated = Self.makeAgyGenMetadataBlob(
+            usage: Self.makeAgyUsageBlob(input: 1_000, output: 250, responseId: "resp-gen-0")
+        )
+        let gen1Filled = Self.makeAgyGenMetadataBlob(
+            usage: Self.makeAgyUsageBlob(input: 500, output: 400, responseId: "resp-gen-1")
+        )
+        insertBlob("INSERT OR REPLACE INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 0, data: gen0Updated)
+        insertBlob("INSERT OR REPLACE INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 1, data: gen1Filled)
+        insertBlob("INSERT OR REPLACE INTO steps(idx, status, metadata) VALUES (?, ?, ?)", idx: 6, status: 3, data: Self.makeAgyStepMetadataBlob(epochSec: epoch, usage: Self.makeAgyUsageBlob(input: 800, output: 150, responseId: "resp-step-6")))
+
+        // Force distinct mtimeNs in cursor so fast-path skip isn't triggered within same filesystem tick
+        let prevCursor = FileCursor(
+            path: p1.cursor.path,
+            inode: p1.cursor.inode,
+            byteOffset: p1.cursor.byteOffset,
+            lastStepIdx: p1.cursor.lastStepIdx,
+            lastGenIdx: p1.cursor.lastGenIdx,
+            mtimeNs: p1.cursor.mtimeNs - 1
+        )
+        let p2 = try XCTUnwrap(AntigravityDBParser.parseIncremental(
+            dbURL: dbURL,
+            sourceName: "agy-default",
+            projectMap: [convUUID: "milkit"],
+            existingCursor: prevCursor
+        ))
+        XCTAssertEqual(p2.cursor.lastGenIdx, 1)
+        XCTAssertEqual(p2.cursor.lastStepIdx, 7)
+        let recGen0 = try XCTUnwrap(p2.records.first(where: { $0.dedupeKey == "agy:resp-gen-0" }))
+        XCTAssertEqual(recGen0.outputTokens, 250)
+        XCTAssertNotNil(p2.records.first(where: { $0.dedupeKey == "agy:resp-gen-1" }))
+        XCTAssertNotNil(p2.records.first(where: { $0.dedupeKey == "agy:resp-step-6" }))
+    }
+
+    func testClaudeJSONLParserIncrementalSessionPinningAndCacheCreationRemainder() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-cc-pin-\(UUID().uuidString)", isDirectory: true)
+        let projDir = tmpRoot
+            .appendingPathComponent("projects", isDirectory: true)
+            .appendingPathComponent("-Users-alice-Developer-fallback-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let fileURL = projDir.appendingPathComponent("sess-pin.jsonl")
+        // Turn 1: real cwd + cache_creation_input_tokens (1M) > explicit 5m (0) + 1h (200k) -> 800k remainder billed at 5m (1.25x)
+        let turn1 = #"{"type":"assistant","requestId":"r1","sessionId":"s-pin","cwd":"/Users/alice/Developer/pinned-real-repo","timestamp":"2026-11-26T12:00:00Z","message":{"id":"m1","model":"claude-haiku-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":200000}}}}"# + "\n"
+        try turn1.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let p1 = try XCTUnwrap(ClaudeJSONLParser.parseIncremental(fileURL: fileURL, existingCursor: nil))
+        let rec1 = try XCTUnwrap(p1.records.first)
+        XCTAssertEqual(rec1.project, "pinned-real-repo")
+        // claude-haiku-5-5 ($1/M base): 200k * 2.0 ($0.40) + 800k * 1.25 ($1.00) = $1.40
+        XCTAssertEqual(rec1.costUSD, 1.40, accuracy: 0.001)
+
+        // Append Turn 2 with temp/noise cwd -> must retain pinned-real-repo across incremental call
+        let turn2 = #"{"type":"assistant","requestId":"r2","sessionId":"s-pin","cwd":"/tmp/scratch-dir","timestamp":"2026-11-26T12:01:00Z","message":{"id":"m2","model":"claude-haiku-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":400000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}}"# + "\n"
+        let fh = try FileHandle(forWritingTo: fileURL)
+        defer { try? fh.close() }
+        try fh.seekToEnd()
+        try fh.write(contentsOf: Data(turn2.utf8))
+        try fh.close()
+
+        let p2 = try XCTUnwrap(ClaudeJSONLParser.parseIncremental(fileURL: fileURL, existingCursor: p1.cursor))
+        let rec2 = try XCTUnwrap(p2.records.first)
+        XCTAssertEqual(rec2.project, "pinned-real-repo", "pinnedSessionProject must persist across incremental parses")
+        // 400k unallocated remainder billed at 5m rate (1.25x * $1.00 * 0.4 = $0.50), not $0
+        XCTAssertEqual(rec2.costUSD, 0.50, accuracy: 0.001)
+    }
+
+    func testCodexJSONLParserZeroTotalTokensAvoidsKeyCollision() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-codex-zero-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileURL = tmpDir.appendingPathComponent("rollout-zero.jsonl")
+        let content = """
+        {"timestamp":"2026-11-26T14:00:00Z","type":"session_meta","payload":{"id":"cx-zero","cwd":"/Users/alice/Developer/milkit"}}
+        {"timestamp":"2026-11-26T14:00:01Z","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}
+        {"timestamp":"2026-11-26T14:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100},"total_token_usage":{"total_tokens":0}}}}
+        {"timestamp":"2026-11-26T14:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":0,"output_tokens":200},"total_token_usage":{"total_tokens":0}}}}
+        """ + "\n"
+        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let parsed = try XCTUnwrap(CodexJSONLParser.parseIncremental(fileURL: fileURL, existingCursor: nil))
+        XCTAssertEqual(parsed.records.count, 2)
+        XCTAssertNotEqual(parsed.records[0].dedupeKey, "codex:cx-zero:total:0")
+        XCTAssertNotEqual(parsed.records[0].dedupeKey, parsed.records[1].dedupeKey)
+    }
+
+    func testProjectNormalizerAdversarialPaths() throws {
+        // Leftmost dev-root marker after -Users-<user> prevents hijacking by later markers in project name
+        XCTAssertEqual(
+            ProjectNormalizer.fromClaudeFolderName("-Users-alice-code-my-developer-portal"),
+            "my-developer-portal"
+        )
+        XCTAssertEqual(
+            ProjectNormalizer.fromClaudeFolderName("-Users-alice-src-claude-code-plugin"),
+            "claude-code-plugin"
+        )
+        XCTAssertEqual(
+            ProjectNormalizer.fromClaudeFolderName("-Users-john-doe-Developer-my-app"),
+            "my-app"
+        )
+
+        // Real project subdir named Caches must NOT be discarded; only /Library/Caches and /.cache are noise
+        XCTAssertEqual(
+            ProjectNormalizer.fromDirectoryPath("/Users/alice/Developer/my-app/Sources/Caches/ImageCache"),
+            "my-app"
+        )
+        XCTAssertEqual(
+            ProjectNormalizer.fromDirectoryPath("/Users/alice/Library/Caches/com.apple.foo"),
+            "general"
+        )
+        XCTAssertEqual(
+            ProjectNormalizer.fromDirectoryPath("/Users/alice/.cache/pip"),
+            "general"
+        )
+        XCTAssertEqual(
+            ProjectNormalizer.fromClaudeFolderName("-Users-alice-Library-Caches-foo"),
+            "general"
+        )
+
+        // Unanchored dev-root names inside a git repo must not hijack project identity
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-adv-norm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let repo = tmpRoot.appendingPathComponent("client-app", isDirectory: true)
+        let codeSub = repo.appendingPathComponent("code", isDirectory: true)
+        let sitesSub = repo.appendingPathComponent("sites/landing", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codeSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sitesSub, withIntermediateDirectories: true)
+
+        XCTAssertEqual(ProjectNormalizer.fromDirectoryPath(codeSub.path), "client-app")
+        XCTAssertEqual(ProjectNormalizer.fromDirectoryPath(sitesSub.path), "client-app")
+
+        // localhost file URI stripping
+        XCTAssertEqual(
+            ProjectNormalizer.fromWorkspaceURI("file://localhost/Users/alice/Developer/local%20host%20app"),
+            "local-host-app"
+        )
+    }
+
+    func testPricingCatalogTokenBoundaryAndGemini4Precedence() {
+        // Substring "o3" inside unrelated model names must NOT match OpenAI o3
+        for nonO3 in ["gemini-pro3", "studio3", "nano3"] {
+            let p = PricingCatalog.pricing(for: nonO3)
+            XCTAssertTrue(p.isEstimated, "\(nonO3) must not match exact OpenAI o3 pricing")
+        }
+        for exactO3 in ["o3", "o3-2025-04-16", "openai/o3"] {
+            let p = PricingCatalog.pricing(for: exactO3)
+            XCTAssertFalse(p.isEstimated, "\(exactO3) should match exact OpenAI o3")
+            XCTAssertEqual(p.inputPerMillion, 2.0, accuracy: 0.0001)
+            XCTAssertEqual(p.outputPerMillion, 8.0, accuracy: 0.0001)
+        }
+
+        // gemini-4-flash-lite must hit Gemini 4 preview (estimated) before generic flash-lite (exact)
+        let g4FlashLite = PricingCatalog.pricing(for: "gemini-4-flash-lite")
+        XCTAssertTrue(g4FlashLite.isEstimated)
+        XCTAssertEqual(g4FlashLite.inputPerMillion, 0.50, accuracy: 0.0001)
+
+        let g25FlashLite = PricingCatalog.pricing(for: "gemini-2.5-flash-lite")
+        XCTAssertFalse(g25FlashLite.isEstimated)
+        XCTAssertEqual(g25FlashLite.inputPerMillion, 0.10, accuracy: 0.0001)
+    }
+
+    func testProtobufWireMalformedFuzzAndNestedTagIsolation() {
+        // Malformed wire payloads must never crash or OOM
+        let malformedSamples: [Data] = [
+            Data(),
+            Data([0x08, 0x80, 0x80]), // truncated varint
+            Data([0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]), // 10-byte overflow varint
+            Data([0x08, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81]), // >64-bit varint
+            Data([0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]), // UInt64.max length-delimited
+            Data([0x0B, 0x01, 0x02]), // wire type 3
+            Data([0x0C, 0x01, 0x02]), // wire type 4
+            Data([0x0E, 0x01, 0x02]), // wire type 6
+            Data([0x0F, 0x01, 0x02]), // wire type 7
+            Data([0x09, 0x01, 0x02]), // truncated 64-bit
+            Data([0x0D, 0x01, 0x02]), // truncated 32-bit
+            Data([0x00, 0x01])        // field number 0
+        ]
+        for sample in malformedSamples {
+            let fields = ProtobufWire.scan(sample)
+            XCTAssertTrue(fields.isEmpty, "Malformed payload should safely return empty fields")
+            _ = AntigravityBlobDecoder.decodeTrajectoryMetadata(sample)
+            _ = AntigravityBlobDecoder.decodeGenMetadata(sample)
+            _ = AntigravityBlobDecoder.decodeStepMetadata(sample)
+        }
+
+        // Nested wireType-2 workspace URI adjacent to printable ASCII field tag 0x42 ('B') + 0x24 ('$')
+        let uri = "file:///Users/alice/Developer/milkit"
+        let siblingUUID = "00000000-0000-4000-8000-000000000001" // length 36 == 0x24 == '$'
+        // Wrap under field 4 (not top-level 1 or 7) so nested recursive walk extracts cleanly without tag bleed
+        let inner = Self.pbStringField(3, uri) + Self.pbStringField(8, siblingUUID) // field 8 wireType 2 -> 0x42 ('B')
+        let blob = Data(Self.pbBytesField(4, inner))
+
+        let decoded = AntigravityBlobDecoder.decodeTrajectoryMetadata(blob)
+        XCTAssertEqual(decoded.workspaceURIs, [uri], "Adjacent printable protobuf tags must not bleed into URI")
+    }
+
+    func testQuotaItemReadyStateAndQuotaReaderNullUtilizationAndResumedCodex() throws {
+        let now = Self.fixedNow
+
+        // 1. Antigravity 100%-remaining (resetsAt == nil) aged 2h -> .ready, NOT stale, respects >7d inactivity
+        let agyReady = QuotaItem(
+            id: "agy-ready",
+            label: "Antigravity",
+            sublabel: "Ultra",
+            provider: .antigravity,
+            usedFraction: 0.0,
+            resetsAt: nil,
+            fetchedAt: now.addingTimeInterval(-7_200),
+            isAvailable: true
+        )
+        XCTAssertEqual(agyReady.health(at: now), .ready)
+        XCTAssertFalse(agyReady.isStale(at: now))
+        XCTAssertNil(agyReady.staleLabel(at: now))
+        let recentDay = LocalDateFormatting.dayAndHour(from: now.addingTimeInterval(-2 * 86_400)).day
+        let staleDay = LocalDateFormatting.dayAndHour(from: now.addingTimeInterval(-10 * 86_400)).day
+        XCTAssertTrue(agyReady.isRelevantForWidget(at: now, providerLastActiveDay: recentDay))
+        XCTAssertFalse(agyReady.isRelevantForWidget(at: now, providerLastActiveDay: staleDay))
+
+        try withClearedQuotaEnv {
+            let tmpHome = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-quota-edge-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpHome, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+            // 2. Claude null / boolean utilization must NOT fabricate 0%
+            let claudeNullJSON = """
+            {"cachedUsageUtilization":{"fetchedAtMs":\(Int64(now.timeIntervalSince1970 * 1000)),"utilization":{"five_hour":{"utilization":null,"resets_at":null},"seven_day":{"utilization":true,"resets_at":null}}}}
+            """
+            try claudeNullJSON.write(to: tmpHome.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+            XCTAssertTrue(QuotaReader.readClaudeQuotas(home: tmpHome).isEmpty)
+
+            // 3. Antigravity quota under .gemini/antigravity-ide is discovered
+            let ideDir = tmpHome.appendingPathComponent(".gemini/antigravity-ide", isDirectory: true)
+            try FileManager.default.createDirectory(at: ideDir, withIntermediateDirectories: true)
+            let ideCache: [String: Any] = [
+                "tier": "Pro",
+                "updated": now.timeIntervalSince1970,
+                "g5_pct": 60.0,
+                "g5_reset": now.addingTimeInterval(3600).timeIntervalSince1970
+            ]
+            try JSONSerialization.data(withJSONObject: ideCache)
+                .write(to: ideDir.appendingPathComponent(".quota_cache.json"))
+            let agyItems = QuotaReader.readAntigravityQuotas(home: tmpHome, now: now)
+            XCTAssertEqual(agyItems.count, 1)
+            XCTAssertEqual(agyItems.first?.effectiveUsedPercent(at: now), 40)
+
+            // 4. Codex resumed session in >2-day-old folder with >128 KB trailing output after rate_limits
+            let sessionsRoot = tmpHome.appendingPathComponent(".codex/sessions", isDirectory: true)
+            let oldFolder = sessionsRoot.appendingPathComponent("2026/11/01", isDirectory: true)
+            for day in ["01", "02", "03", "04"] {
+                let d = sessionsRoot.appendingPathComponent("2026/11/\(day)", isDirectory: true)
+                try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+                let f = d.appendingPathComponent("rollout-\(day).jsonl")
+                let olderLine = #"{"timestamp":"2026-11-\#(day)T10:00:00Z","type":"event_msg","payload":{"rate_limits":{"primary":{"used_percent":12,"resets_at":1795700000}}}}"# + "\n"
+                try olderLine.write(to: f, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: f.path)
+            }
+            let resumedFile = oldFolder.appendingPathComponent("rollout-resumed.jsonl")
+            let rateLimitLine = #"{"timestamp":"2026-11-26T11:55:00Z","type":"event_msg","payload":{"rate_limits":{"primary":{"used_percent":67,"resets_at":1795712400}}}}"# + "\n"
+            let fillerLine = #"{"timestamp":"2026-11-26T11:56:00Z","type":"event_msg","payload":{"note":""# + String(repeating: "x", count: 1_000) + #""}}"# + "\n"
+            var blob = rateLimitLine
+            for _ in 0..<200 { blob += fillerLine } // ~210 KB tail (> 128 KB first window)
+            try blob.write(to: resumedFile, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: resumedFile.path)
+
+            let codexQuotas = QuotaReader.readCodexQuotas(home: tmpHome)
+            let primary = try XCTUnwrap(codexQuotas.first(where: { $0.id == "codex-5h" }))
+            XCTAssertEqual(primary.usedFraction, 0.67, accuracy: 0.001)
+        }
+    }
+
+    func testNumberFormattingBoundariesAndProjectStatZeroCost() {
+        XCTAssertEqual(NumberFormatting.splitUSD(123.4599).major, "$123.46")
+        XCTAssertEqual(NumberFormatting.splitUSD(123.4599).subCents, "")
+
+        let expected1000 = "$\(1000.formatted(.number)).00"
+        XCTAssertEqual(NumberFormatting.splitUSD(999.99999).major, expected1000)
+        XCTAssertEqual(NumberFormatting.splitUSD(999.99999).subCents, "")
+
+        for nonFinite in [Double.nan, .infinity, -.infinity] {
+            let s = NumberFormatting.splitUSD(nonFinite)
+            XCTAssertEqual(s.major, "$0.00")
+            XCTAssertEqual(s.subCents, "")
+            XCTAssertEqual(NumberFormatting.compactUSD(nonFinite), "$0.00")
+        }
+
+        XCTAssertEqual(NumberFormatting.compactTokens(999_999), "1.0M")
+        XCTAssertEqual(NumberFormatting.compactTokens(999_950_000), "1.00B")
+
+        let zeroProj = ProjectStat(
+            project: "zero-cost",
+            totalTokens: 1_000,
+            costUSD: 0.0,
+            cacheSavedUSD: 0.0,
+            claudeCostUSD: 0.0,
+            codexCostUSD: 0.0,
+            agyCostUSD: 0.0,
+            sessions: 1
+        )
+        XCTAssertEqual(zeroProj.claudeShare, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(zeroProj.codexShare, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(zeroProj.agyShare, 0.0, accuracy: 0.0001)
+    }
+
+    func testLocalDateFormattingValidationAnd4DigitYear() throws {
+        let invalid = [
+            "2026-99-99T99:99:99Z",
+            "2026-02-29T12:00:00Z", // non-leap year
+            "2026-11-26T15:45:00Zfoo",
+            "2026-11-26T15:45:00.000",
+            "2026-11-26T15:45:00.",
+            "2026-11-26T15:45:00+25:00",
+            "2026-11-26T15:45:00+01:99"
+        ]
+        for s in invalid {
+            XCTAssertNil(LocalDateFormatting.parseISO8601(s), "Expected nil for invalid ISO-8601: \(s)")
+        }
+        XCTAssertNotNil(LocalDateFormatting.parseISO8601("2024-02-29T12:00:00Z"))
+
+        // 4-digit zero-padded year sorts lexicographically before modern years
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let year999 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 999, month: 6, day: 15, hour: 12)))
+        let formatted = LocalDateFormatting.dayAndHour(from: year999)
+        XCTAssertEqual(formatted.day.count, 10)
+        XCTAssertTrue(formatted.day.hasPrefix("0999-"), "Expected 4-digit zero-padded year, got \(formatted.day)")
+        XCTAssertLessThan(formatted.day, "2026-01-01")
+    }
+
+    func testPureViewAnalyticsFormatHelpersHeadlessly() {
+        // deltaBadgeText clamping & non-finite safety
+        XCTAssertNil(AnalyticsFormat.deltaBadgeText(nil, rangeLabel: "30D"))
+        XCTAssertNil(AnalyticsFormat.deltaBadgeText(.nan, rangeLabel: "30D"))
+        XCTAssertNil(AnalyticsFormat.deltaBadgeText(.infinity, rangeLabel: "30D"))
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(12.5, rangeLabel: "30D"), ">+999% vs prev 30D")
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(1e20, rangeLabel: "30D"), ">+999% vs prev 30D")
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(-2.5, rangeLabel: "30D"), "<-100% vs prev 30D")
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(0.25, rangeLabel: "7D"), "+25% vs prev 7D")
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(-0.10, rangeLabel: "7D"), "-10% vs prev 7D")
+        XCTAssertEqual(AnalyticsFormat.deltaBadgeText(0.0, rangeLabel: "7D"), "0% vs prev 7D")
+
+        // percentInt NaN & clamping
+        XCTAssertEqual(AnalyticsFormat.percentInt(.nan), 0)
+        XCTAssertEqual(AnalyticsFormat.percentInt(.infinity), 0)
+        XCTAssertEqual(AnalyticsFormat.percentInt(-0.2), 0)
+        XCTAssertEqual(AnalyticsFormat.percentInt(0.666), 67)
+        XCTAssertEqual(AnalyticsFormat.percentInt(1.5), 100)
+
+        // relativeDayLabel Gregorian consistency with injected now
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+        let todayKey = LocalDateFormatting.dayAndHour(from: todayStart).day
+        let yestKey = LocalDateFormatting.dayAndHour(from: cal.date(byAdding: .day, value: -1, to: todayStart)!).day
+        let fiveDaysKey = LocalDateFormatting.dayAndHour(from: cal.date(byAdding: .day, value: -5, to: todayStart)!).day
+        XCTAssertEqual(AnalyticsFormat.relativeDayLabel(todayKey, now: now), "Today")
+        XCTAssertEqual(AnalyticsFormat.relativeDayLabel(yestKey, now: now), "Yesterday")
+        XCTAssertEqual(AnalyticsFormat.relativeDayLabel(fiveDaysKey, now: now), "5d ago")
+        XCTAssertEqual(AnalyticsFormat.relativeDayLabel(nil, now: now), "No activity")
+        XCTAssertEqual(AnalyticsFormat.hourLabel(5), "05:00")
+        XCTAssertEqual(AnalyticsFormat.shortDayKey("2026-11-26"), "Nov 26")
     }
 }

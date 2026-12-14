@@ -91,9 +91,10 @@ public final class AppState {
     }
     public var velocityMetric: VelocityMetric = .apiCost
 
-    // Live spend delta & burst state (updated ONLY on real live FSEvents deltas or explicit preview)
+    // Live spend delta & burst state (`lastSpendDelta` strictly holds real live FSEvents deltas)
     public var livePulseCount: Int = 0
     public var lastSpendDelta: SpendDeltaEvent? = nil
+    public var lastSpendPreview: SpendDeltaEvent? = nil
     public var spendEventID: UUID = UUID()
     public var recentSpendDeltas: [SpendDeltaEvent] = []
 
@@ -107,13 +108,16 @@ public final class AppState {
 
     @ObservationIgnored private var engine: UsageEngine?
     @ObservationIgnored private var started = false
-    @ObservationIgnored private var queryTask: Task<Void, Never>?
-    @ObservationIgnored private var detailTask: Task<Void, Never>?
-    @ObservationIgnored private var projectDetailTask: Task<Void, Never>?
-    @ObservationIgnored private var midnightTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var startupTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var queryTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var detailTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var projectDetailTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var midnightTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var dayChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var timeZoneObserver: NSObjectProtocol?
     @ObservationIgnored private var filterGeneration: UInt64 = 0
     @ObservationIgnored private var appliedFilterGeneration: UInt64 = 0
-    @ObservationIgnored private var lastDashboardSnapshotAt: Date = .distantPast
+    @ObservationIgnored private var lastDashboardSnapshotSeq: UInt64 = 0
 
     private enum Keys {
         static let metric = "milkit.metric"
@@ -142,6 +146,36 @@ public final class AppState {
         SoundEngine.shared.volume = Float(self.soundVolume)
     }
 
+    deinit {
+        startupTask?.cancel()
+        queryTask?.cancel()
+        detailTask?.cancel()
+        projectDetailTask?.cancel()
+        midnightTask?.cancel()
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+        }
+        if let timeZoneObserver {
+            NotificationCenter.default.removeObserver(timeZoneObserver)
+        }
+    }
+
+    /// Most recent spend reaction (either real live delta or explicit Settings preview) for widget bursts.
+    public var activeSpendReaction: SpendDeltaEvent? {
+        switch (lastSpendDelta, lastSpendPreview) {
+        case (let live?, let preview?):
+            if preview.id == spendEventID { return preview }
+            if live.id == spendEventID { return live }
+            return preview.timestamp >= live.timestamp ? preview : live
+        case (let live?, nil):
+            return live
+        case (nil, let preview?):
+            return preview
+        case (nil, nil):
+            return nil
+        }
+    }
+
     public var preferredColorScheme: ColorScheme? {
         switch appearanceOverride {
         case .system: nil
@@ -166,8 +200,8 @@ public final class AppState {
 
     public var lastActiveProject: String? {
         let cutoff = Date().addingTimeInterval(-300)
-        if let recent = recentSpendDeltas.last(where: { $0.timestamp >= cutoff }),
-           let project = recent.topProject, !project.isEmpty {
+        if let recent = recentSpendDeltas.last(where: { $0.timestamp >= cutoff && !($0.topProject ?? "").isEmpty }),
+           let project = recent.topProject {
             return project
         }
         if let last = lastSpendDelta, !last.isPreview,
@@ -266,25 +300,45 @@ public final class AppState {
     public func startEngineIfNeeded() {
         guard !started else { return }
         started = true
-        do {
-            let eng = try UsageEngine()
-            self.engine = eng
-            let initialProvider = providerFilter
-            let initialDays = timeRange.dayCount
+        startupTask?.cancel()
+        startupTask = Task { [weak self] in
+            do {
+                // Construct UsageEngine (SQLite open/WAL recovery/migration) off @MainActor
+                let eng = try await Task.detached(priority: .userInitiated) {
+                    try UsageEngine()
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.engine = eng
+                self.engineInitError = nil
 
-            Task { [weak self] in
-                if initialProvider != .all || initialDays != 30 {
-                    _ = await eng.updateQuery(provider: initialProvider, rangeDays: initialDays)
+                self.startMidnightRolloverTask(engine: eng)
+                self.observeCalendarAndTimezoneChanges(engine: eng)
+
+                let initialProvider = self.providerFilter
+                let initialDays = self.timeRange.dayCount
+                let initialGen = self.filterGeneration
+                if initialProvider != .all || initialDays != 30 || initialGen > 0 {
+                    if let result = await eng.updateQuery(
+                        provider: initialProvider,
+                        rangeDays: initialDays,
+                        generation: initialGen
+                    ), !Task.isCancelled, self.filterGeneration == initialGen {
+                        self.appliedFilterGeneration = initialGen
+                        self.lastDashboardSnapshotSeq = max(self.lastDashboardSnapshotSeq, result.sequence)
+                        self.snapshot = result.snapshot
+                    }
                 }
-                await eng.start { [weak self] dashSnap, widSnap, spendDelta in
+
+                await eng.start { [weak self] dashSnap, widSnap, spendDelta, queryGen, snapSeq in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.widgetSnapshot = widSnap
 
-                        // Guard against stale snapshots racing an in-flight or newer reloadFilteredSnapshot()
-                        if self.appliedFilterGeneration == self.filterGeneration
-                            && dashSnap.generatedAt >= self.lastDashboardSnapshotAt {
-                            self.lastDashboardSnapshotAt = dashSnap.generatedAt
+                        // Guard against stale/out-of-order snapshots via monotonic queryGeneration + sequence
+                        if queryGen == self.filterGeneration
+                            && snapSeq >= self.lastDashboardSnapshotSeq {
+                            self.appliedFilterGeneration = queryGen
+                            self.lastDashboardSnapshotSeq = snapSeq
                             self.snapshot = dashSnap
                             self.refreshSelectedDayIfOpen(using: dashSnap)
                             self.refreshSelectedProjectIfOpen()
@@ -292,7 +346,7 @@ public final class AppState {
 
                         // Real live FSEvents spend delta ONLY (never cold backfill, never silent on first prompt of day)
                         if let delta = spendDelta {
-                            let cutoff = Date().addingTimeInterval(-60)
+                            let cutoff = Date().addingTimeInterval(-300)
                             self.recentSpendDeltas.removeAll { $0.timestamp < cutoff }
                             self.recentSpendDeltas.append(delta)
                             self.lastSpendDelta = delta
@@ -302,20 +356,21 @@ public final class AppState {
                         }
                     }
                 }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.logger.error("Failed to initialize UsageEngine: \(error.localizedDescription)")
+                self.engineInitError = error.localizedDescription
             }
-            startMidnightRolloverTask(engine: eng)
-        } catch {
-            logger.error("Failed to initialize UsageEngine: \(error.localizedDescription, privacy: .public)")
-            self.engineInitError = error.localizedDescription
         }
     }
 
     private func startMidnightRolloverTask(engine: UsageEngine) {
         midnightTask?.cancel()
-        midnightTask = Task { [weak self] in
+        midnightTask = Task { [weak self, weak engine] in
             while !Task.isCancelled {
                 let now = Date()
-                let cal = Calendar.current
+                var cal = Calendar(identifier: .gregorian)
+                cal.timeZone = .autoupdatingCurrent
                 let nextMidnight = cal.nextDate(
                     after: now,
                     matching: DateComponents(hour: 0, minute: 0, second: 2),
@@ -323,9 +378,41 @@ public final class AppState {
                 ) ?? cal.startOfDay(for: now).addingTimeInterval(86_402)
                 let waitSeconds = max(1.0, nextMidnight.timeIntervalSince(now))
                 try? await Task.sleep(for: .seconds(waitSeconds))
-                guard !Task.isCancelled, self != nil else { return }
+                guard !Task.isCancelled, self != nil, let engine else { return }
                 await engine.reloadForMidnightRollover()
             }
+        }
+    }
+
+    private func observeCalendarAndTimezoneChanges(engine: UsageEngine) {
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+        }
+        if let timeZoneObserver {
+            NotificationCenter.default.removeObserver(timeZoneObserver)
+        }
+
+        let handleShift: @Sendable () -> Void = { [weak self, weak engine] in
+            Task { @MainActor [weak self, weak engine] in
+                guard let self, let engine else { return }
+                self.startMidnightRolloverTask(engine: engine)
+                await engine.reloadForMidnightRollover()
+            }
+        }
+
+        dayChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { _ in
+            handleShift()
+        }
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { _ in
+            handleShift()
         }
     }
 
@@ -348,10 +435,10 @@ public final class AppState {
             topModel: nil,
             isPreview: true
         )
-        self.lastSpendDelta = preview
+        self.lastSpendPreview = preview
         self.spendEventID = preview.id
         self.livePulseCount += 1
-        SoundEngine.shared.play(.liveChime, force: true)
+        SoundEngine.shared.play(.liveChime, bypassRateLimit: true, ignoreMute: false)
     }
 
     public func cycleMetric() {
@@ -373,11 +460,12 @@ public final class AppState {
 
     public func selectDay(_ day: DayActivity) {
         guard let engine else { return }
+        let prov = providerFilter
         detailTask?.cancel()
         detailTask = Task { [weak self] in
-            let detail = await engine.dayBreakdown(for: day)
-            guard !Task.isCancelled else { return }
-            self?.selectedDayDetail = detail
+            let detail = await engine.dayBreakdown(for: day, provider: prov)
+            guard !Task.isCancelled, let self, self.providerFilter == prov else { return }
+            self.selectedDayDetail = detail
         }
     }
 
@@ -389,6 +477,9 @@ public final class AppState {
 
     public func selectProject(_ project: String) {
         guard let engine else { return }
+        if selectedProjectDetail?.project != project {
+            selectedProjectDetail = nil
+        }
         selectedProject = project
         isLoadingProjectDetail = true
         let prov = providerFilter
@@ -396,7 +487,11 @@ public final class AppState {
         projectDetailTask?.cancel()
         projectDetailTask = Task { [weak self] in
             let detail = await engine.fetchProjectDetail(project: project, rangeDays: days, provider: prov)
-            guard !Task.isCancelled, let self, self.selectedProject == project else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.selectedProject == project,
+                  self.providerFilter == prov,
+                  self.timeRange.dayCount == days else { return }
             self.selectedProjectDetail = detail
             self.isLoadingProjectDetail = false
         }
@@ -415,6 +510,11 @@ public final class AppState {
         Task { await engine.refreshNow() }
     }
 
+    internal func attachEngineForTesting(_ engine: UsageEngine) {
+        self.engine = engine
+        self.started = true
+    }
+
     public func rebuildIndex() {
         guard let engine else { return }
         clearSelectedDay()
@@ -423,19 +523,26 @@ public final class AppState {
     }
 
     private func reloadFilteredSnapshot() {
-        guard let engine else { return }
         filterGeneration &+= 1
         let myGen = filterGeneration
+        guard let engine else { return }
         let prov = providerFilter
         let days = timeRange.dayCount
         queryTask?.cancel()
         queryTask = Task { [weak self] in
-            let snap = await engine.updateQuery(provider: prov, rangeDays: days)
+            guard let result = await engine.updateQuery(
+                provider: prov,
+                rangeDays: days,
+                generation: myGen
+            ) else { return }
             guard !Task.isCancelled, let self, self.filterGeneration == myGen else { return }
+            guard self.appliedFilterGeneration != myGen || result.sequence >= self.lastDashboardSnapshotSeq else {
+                return
+            }
             self.appliedFilterGeneration = myGen
-            self.lastDashboardSnapshotAt = snap.generatedAt
-            self.snapshot = snap
-            self.refreshSelectedDayIfOpen(using: snap)
+            self.lastDashboardSnapshotSeq = max(self.lastDashboardSnapshotSeq, result.sequence)
+            self.snapshot = result.snapshot
+            self.refreshSelectedDayIfOpen(using: result.snapshot)
             self.refreshSelectedProjectIfOpen()
         }
     }
@@ -446,14 +553,15 @@ public final class AppState {
         let visibleSlots = dashboardHeatmapWeeks * 7
         let visibleDays = snap.dailySeries.suffix(visibleSlots)
         guard let updatedDay = visibleDays.first(where: { $0.id == currentID }) else {
-            selectedDayDetail = nil
+            clearSelectedDay()
             return
         }
+        let prov = providerFilter
         detailTask?.cancel()
         detailTask = Task { [weak self] in
-            let detail = await engine.dayBreakdown(for: updatedDay)
-            guard !Task.isCancelled else { return }
-            self?.selectedDayDetail = detail
+            let detail = await engine.dayBreakdown(for: updatedDay, provider: prov)
+            guard !Task.isCancelled, let self, self.providerFilter == prov else { return }
+            self.selectedDayDetail = detail
         }
     }
 
@@ -465,7 +573,11 @@ public final class AppState {
         projectDetailTask?.cancel()
         projectDetailTask = Task { [weak self] in
             let detail = await engine.fetchProjectDetail(project: project, rangeDays: days, provider: prov)
-            guard !Task.isCancelled, let self, self.selectedProject == project else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.selectedProject == project,
+                  self.providerFilter == prov,
+                  self.timeRange.dayCount == days else { return }
             self.selectedProjectDetail = detail
             self.isLoadingProjectDetail = false
         }

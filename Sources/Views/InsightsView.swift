@@ -34,7 +34,8 @@ internal enum AnalyticsFormat {
               let day = Int(parts[2]) else {
             return shortDayKey(dayKey)
         }
-        let cal = Calendar.current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
         guard let dayDate = cal.date(from: DateComponents(year: year, month: month, day: day)) else {
             return shortDayKey(dayKey)
         }
@@ -63,12 +64,20 @@ internal enum AnalyticsFormat {
     }
 
     static func percentInt(_ ratio: Double) -> Int {
-        Int((max(0, min(1, ratio)) * 100.0).rounded())
+        guard ratio.isFinite else { return 0 }
+        return Int((max(0, min(1, ratio)) * 100.0).rounded())
     }
 
     static func deltaBadgeText(_ ratio: Double?, rangeLabel: String) -> String? {
         guard let ratio, ratio.isFinite else { return nil }
-        let pct = Int((ratio * 100.0).rounded())
+        let rawPct = (ratio * 100.0).rounded()
+        if rawPct > 999.0 {
+            return ">+999% vs prev \(rangeLabel)"
+        }
+        if rawPct < -100.0 {
+            return "<-100% vs prev \(rangeLabel)"
+        }
+        let pct = Int(rawPct)
         let sign = pct > 0 ? "+" : ""
         return "\(sign)\(pct)% vs prev \(rangeLabel)"
     }
@@ -983,8 +992,9 @@ private struct CacheAndTokenAnatomyCard: View {
         let netShare = gross > 0.0001 ? max(0, min(1, netCostUSD / gross)) : 0
         let savedShare = gross > 0.0001 ? max(0, min(1, cacheSavedUSD / gross)) : 0
 
-        let estShare = max(0, min(1, efficiency.estimatedCostShare))
-        let exactShare = max(0, min(1, 1.0 - estShare))
+        let hasSpend = gross > 0.0001
+        let estShare = hasSpend ? max(0, min(1, efficiency.estimatedCostShare)) : 0
+        let exactShare = hasSpend ? max(0, min(1, 1.0 - estShare)) : 0
         let exactPct = AnalyticsFormat.percentInt(exactShare)
         let estPct = AnalyticsFormat.percentInt(estShare)
 
@@ -1126,20 +1136,20 @@ private struct CacheAndTokenAnatomyCard: View {
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 8) {
-                        Text("\(exactPct)% exact")
+                        Text(hasSpend ? "\(exactPct)% exact" : "—")
                             .font(AppTypography.monoCaption(11))
-                            .foregroundStyle(green)
+                            .foregroundStyle(hasSpend ? green : .secondary)
                         Spacer()
-                        Text("\(estPct)% ~est.")
+                        Text(hasSpend ? "\(estPct)% ~est." : "0% ~est.")
                             .font(AppTypography.monoCaption(11))
                             .foregroundStyle(.secondary)
-                            .opacity(estPct > 0 ? 1.0 : 0.6)
+                            .opacity(hasSpend && estPct > 0 ? 1.0 : 0.6)
                     }
                     .monospacedDigit()
 
                     DualRatioBar(
-                        leadingWeight: gross > 0.0001 ? exactShare : 0,
-                        trailingWeight: gross > 0.0001 ? estShare : 0,
+                        leadingWeight: hasSpend ? exactShare : 0,
+                        trailingWeight: hasSpend ? estShare : 0,
                         leadingColor: green,
                         trailingColor: Color.orange.opacity(0.75),
                         height: 6,
@@ -1147,7 +1157,11 @@ private struct CacheAndTokenAnatomyCard: View {
                         minSegmentWidth: 4
                     )
 
-                    Text(estPct == 0 ? "100% matched against local pricing catalog" : "Estimated rows use nearest model-family rates")
+                    Text(
+                        !hasSpend
+                            ? "No spend recorded in this window"
+                            : (estPct == 0 ? "100% matched against local pricing catalog" : "Estimated rows use nearest model-family rates")
+                    )
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

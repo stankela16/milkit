@@ -45,17 +45,14 @@ public final class SoundEngine {
         self.isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
-    public func play(_ effect: Effect, force: Bool = false) {
+    public func play(_ effect: Effect, bypassRateLimit: Bool = false, ignoreMute: Bool = false) {
         guard !isTestHost else { return }
-        guard force || isEnabled else { return }
-        let effectiveVolume = max(0, min(1, volume))
-        guard effectiveVolume > 0.005 else { return }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        if !force, let last = lastPlayedAt[effect], (now - last) < effect.minIntervalSeconds {
-            return
-        }
-        lastPlayedAt[effect] = now
+        guard let effectiveVolume = evaluatePlayback(
+            effect,
+            now: CFAbsoluteTimeGetCurrent(),
+            bypassRateLimit: bypassRateLimit,
+            ignoreMute: ignoreMute
+        ) else { return }
 
         let pool = poolFor(effect)
         guard !pool.isEmpty else { return }
@@ -68,6 +65,23 @@ public final class SoundEngine {
             player.currentTime = 0
         }
         player.play()
+    }
+
+    internal func evaluatePlayback(
+        _ effect: Effect,
+        now: CFAbsoluteTime,
+        bypassRateLimit: Bool = false,
+        ignoreMute: Bool = false
+    ) -> Float? {
+        guard ignoreMute || isEnabled else { return nil }
+        let effectiveVolume = volume.isFinite ? max(0, min(1, volume)) : 0
+        guard effectiveVolume > 0.005 else { return nil }
+
+        if !bypassRateLimit, let last = lastPlayedAt[effect], (now - last) < effect.minIntervalSeconds {
+            return nil
+        }
+        lastPlayedAt[effect] = now
+        return effectiveVolume
     }
 
     private func poolFor(_ effect: Effect) -> [AVAudioPlayer] {
@@ -90,7 +104,10 @@ public final class SoundEngine {
                 players.append(p)
             }
         }
-        pools[effect] = players
+        // Only cache non-empty pools so transient CoreAudio init failures can recover on later plays
+        if !players.isEmpty {
+            pools[effect] = players
+        }
         return players
     }
 }

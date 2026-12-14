@@ -179,17 +179,7 @@ public enum PricingCatalog {
             )
         }
 
-        // Google Gemini family (specific & internal/preview slugs before generic generation prefixes)
-        if m.contains("flash-lite") {
-            return ModelPricing(
-                canonicalName: m,
-                inputPerMillion: 0.10,
-                outputPerMillion: 0.40,
-                cacheReadPerMillion: 0.025,
-                cacheCreatePerMillion: 0.10,
-                isEstimated: false
-            )
-        }
+        // Google Gemini family (preview/internal Gemini 4 slugs strictly before generic flash-lite/generation prefixes)
         // Preview / internal Antigravity Gemini 4 & worker/orchestrator slugs (transparently marked estimated)
         if m.contains("gemini-flash-worker-agy")
             || m.contains("gemini-4-hydrogen")
@@ -223,6 +213,16 @@ public enum PricingCatalog {
                 cacheReadPerMillion: 0.20,
                 cacheCreatePerMillion: 2.0,
                 isEstimated: true
+            )
+        }
+        if m.contains("flash-lite") {
+            return ModelPricing(
+                canonicalName: m,
+                inputPerMillion: 0.10,
+                outputPerMillion: 0.40,
+                cacheReadPerMillion: 0.025,
+                cacheCreatePerMillion: 0.10,
+                isEstimated: false
             )
         }
         // Gemini 3 public API rates (exact)
@@ -339,7 +339,7 @@ public enum PricingCatalog {
                 isEstimated: false
             )
         }
-        if m.contains("o3") {
+        if matchesModelToken(m, token: "o3") {
             return ModelPricing(
                 canonicalName: m,
                 inputPerMillion: 2.0,
@@ -423,5 +423,30 @@ public enum PricingCatalog {
 
     public static func modelSlug(forEnum value: UInt64) -> String {
         "model-\(value)"
+    }
+
+    private static func matchesModelToken(_ model: String, token: String) -> Bool {
+        var searchStart = model.startIndex
+        while let range = model.range(of: token, range: searchStart..<model.endIndex) {
+            let beforeOK: Bool
+            if range.lowerBound == model.startIndex {
+                beforeOK = true
+            } else {
+                let prev = model[model.index(before: range.lowerBound)]
+                beforeOK = !(prev.isLetter || prev.isNumber)
+            }
+            let afterOK: Bool
+            if range.upperBound == model.endIndex {
+                afterOK = true
+            } else {
+                let next = model[range.upperBound]
+                afterOK = !(next.isLetter || next.isNumber)
+            }
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
     }
 }

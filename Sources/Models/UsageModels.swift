@@ -274,7 +274,7 @@ public struct ProjectStat: Sendable, Identifiable, Hashable {
     public var id: String { project }
 
     public var claudeShare: Double {
-        guard costUSD > 0 else { return 0.5 }
+        guard costUSD > 0 else { return 0 }
         return min(1, max(0, claudeCostUSD / costUSD))
     }
 
@@ -448,7 +448,7 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
     }
 
     private func hasLiveSecondaryWindow(at now: Date) -> Bool {
-        guard let secUsed = secondaryUsedFraction, secUsed > 0.0001 else { return false }
+        guard let secUsed = secondaryUsedFraction, secUsed.isFinite, secUsed > 0.0001 else { return false }
         guard let secReset = secondaryResetsAt else { return true }
         return secReset > now
     }
@@ -477,11 +477,12 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
     public func effectiveUsedFraction(at now: Date = Date()) -> Double {
         if !isAvailable { return 0 }
         if let resetsAt, resetsAt <= now {
-            if hasLiveSecondaryWindow(at: now), let secUsed = secondaryUsedFraction {
+            if hasLiveSecondaryWindow(at: now), let secUsed = secondaryUsedFraction, secUsed.isFinite {
                 return min(1, max(0, secUsed))
             }
             return 0
         }
+        guard usedFraction.isFinite else { return 0 }
         return min(1, max(0, usedFraction))
     }
 
@@ -535,7 +536,7 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
         guard let fetchedAt else { return false }
         let age = max(0, now.timeIntervalSince(fetchedAt))
         if age >= Self.inactiveThresholdSeconds { return true }
-        return age >= Self.staleThresholdSeconds && !isExpired(at: now)
+        return age >= Self.staleThresholdSeconds && health(at: now) != .ready
     }
 
     public var isStale: Bool {
@@ -546,7 +547,7 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
         guard let fetchedAt else { return nil }
         let age = max(0, now.timeIntervalSince(fetchedAt))
         guard age >= Self.inactiveThresholdSeconds
-            || (age >= Self.staleThresholdSeconds && !isExpired(at: now)) else {
+            || (age >= Self.staleThresholdSeconds && health(at: now) != .ready) else {
             return nil
         }
         let ageMins = Int(age / 60)
@@ -561,8 +562,9 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
     }
 
     public func isRelevantForWidget(at now: Date = Date(), providerLastActiveDay: String? = nil) -> Bool {
-        guard isAvailable, health(at: now) != .inactive else { return false }
-        if isExpired(at: now),
+        let currentHealth = health(at: now)
+        guard isAvailable, currentHealth != .inactive else { return false }
+        if currentHealth == .ready,
            let dayKey = providerLastActiveDay,
            let daysAgo = Self.daysSinceDayKey(dayKey, relativeTo: now),
            daysAgo > 7 {
@@ -590,7 +592,8 @@ public struct QuotaItem: Sendable, Identifiable, Hashable {
               let day = Int(parts[2]) else {
             return nil
         }
-        let calendar = Calendar.current
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
         guard let dayDate = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
             return nil
         }
@@ -1016,24 +1019,30 @@ public struct UsageSnapshot: Sendable {
 
 public enum NumberFormatting {
     public static func splitUSD(_ value: Double) -> (major: String, subCents: String) {
+        guard value.isFinite else { return ("$0.00", "") }
         let clamped = max(0, value)
-        if clamped >= 1000 {
+        if clamped >= 100 {
             let formatted = String(format: "%.2f", clamped)
             let parts = formatted.split(separator: ".")
-            let intVal = Int(parts.first ?? "0") ?? 0
-            let grouped = intVal.formatted(.number)
-            return ("$\(grouped).\(parts.last ?? "00")", "")
+            let intStr = String(parts.first ?? "0")
+            let fracStr = parts.count > 1 ? String(parts[1]) : "00"
+            if let intVal = Int(intStr), intVal >= 1000 {
+                let grouped = intVal.formatted(.number)
+                return ("$\(grouped).\(fracStr)", "")
+            }
+            return ("$\(intStr).\(fracStr)", "")
         }
         let s = String(format: "%.4f", clamped)
         let parts = s.split(separator: ".")
-        let intPart = String(parts[0])
-        let frac = String(parts[1])
+        let intPart = String(parts.first ?? "0")
+        let frac = parts.count > 1 ? String(parts[1]) : "0000"
         let cents = String(frac.prefix(2))
         let sub = String(frac.dropFirst(2).prefix(2))
-        return ("$\(intPart).\(cents)", clamped < 100 ? sub : "")
+        return ("$\(intPart).\(cents)", intPart.count < 3 ? sub : "")
     }
 
     public static func compactUSD(_ value: Double) -> String {
+        guard value.isFinite else { return "$0.00" }
         let v = max(0, value)
         if v >= 999.5 { return String(format: "$%.1fK", v / 1000) }
         if v >= 100 { return String(format: "$%.0f", v) }
@@ -1044,8 +1053,8 @@ public enum NumberFormatting {
     public static func compactTokens(_ count: Int64) -> String {
         let clamped = max(0, count)
         let d = Double(clamped)
-        if d >= 1_000_000_000 { return String(format: "%.2fB", d / 1_000_000_000) }
-        if d >= 1_000_000 { return String(format: "%.1fM", d / 1_000_000) }
+        if d >= 999_950_000 { return String(format: "%.2fB", d / 1_000_000_000) }
+        if d >= 999_950 { return String(format: "%.1fM", d / 1_000_000) }
         if d >= 1_000 { return String(format: "%.1fK", d / 1_000) }
         return "\(clamped)"
     }

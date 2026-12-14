@@ -52,11 +52,11 @@ public enum CodexJSONLParser {
     ) -> (records: [UsageRecord], cursor: FileCursor)? {
         let path = fileURL.path
         var st = stat()
-        guard stat(path, &st) == 0 else { return nil }
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
 
         let fileSize = Int64(st.st_size)
         let inode = Int64(st.st_ino)
-        let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        let mtimeNs = safeMtimeNs(st.st_mtimespec)
         let mtime = Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))
 
         var startOffset: Int64 = 0
@@ -167,7 +167,7 @@ public enum CodexJSONLParser {
             let ts = (!tsStr.isEmpty ? LocalDateFormatting.parseISO8601(tsStr) : nil) ?? mtime
             let (day, hour) = LocalDateFormatting.dayAndHour(from: ts)
             let dedupeKey: String
-            if let totalTokens = dto.payload?.info?.total_token_usage?.total_tokens {
+            if let totalTokens = dto.payload?.info?.total_token_usage?.total_tokens, totalTokens > 0 {
                 dedupeKey = "codex:\(sessionId):total:\(totalTokens)"
             } else {
                 dedupeKey = "codex:\(sessionId):\(tsStr):\(rawInput + outTok)"
@@ -373,5 +373,13 @@ public enum CodexJSONLParser {
         if let id = tailSessionId { sessionId = id }
         if let p = tailProject { project = p }
         if let m = tailModel { currentModel = m }
+    }
+
+    @inline(__always)
+    private static func safeMtimeNs(_ ts: timespec) -> Int64 {
+        let (secNs, overflow1) = Int64(ts.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        if overflow1 { return ts.tv_sec >= 0 ? Int64.max : Int64.min }
+        let (total, overflow2) = secNs.addingReportingOverflow(Int64(ts.tv_nsec))
+        return overflow2 ? (secNs >= 0 ? Int64.max : Int64.min) : total
     }
 }

@@ -262,7 +262,16 @@ public enum AntigravityBlobDecoder {
             }
         }
 
-        // Fallback printable byte scan when structured fields didn't yield a workspace path
+        // Fallback 1: bounded recursive protobuf wire walk over nested wireType-2 fields
+        // so extracted URI strings respect exact protobuf length delimiters without bleeding into adjacent tags.
+        if uris.isEmpty {
+            var remainingBudget = 512
+            for candidate in collectNestedWorkspaceURIs(in: data, depth: 0, maxDepth: 4, budget: &remainingBudget) {
+                addURI(candidate)
+            }
+        }
+
+        // Fallback 2: printable byte scan only for non-protobuf raw blobs when structured scanning yielded nothing.
         if uris.isEmpty {
             for candidate in scanPrintablePaths(in: data) {
                 addURI(candidate)
@@ -270,6 +279,60 @@ public enum AntigravityBlobDecoder {
         }
 
         return (uris, ids)
+    }
+
+    private static func collectNestedWorkspaceURIs(
+        in data: Data,
+        depth: Int,
+        maxDepth: Int,
+        budget: inout Int
+    ) -> [String] {
+        guard depth <= maxDepth, budget > 0 else { return [] }
+        var found: [String] = []
+        for f in ProtobufWire.scan(data) where f.wireType == 2 {
+            guard budget > 0 else { break }
+            budget -= 1
+            let slice = f.slice
+            guard slice.count >= 4 else { continue }
+            if let str = String(data: slice, encoding: .utf8),
+               looksLikeCleanWorkspaceURI(str) {
+                found.append(str)
+            } else if depth < maxDepth {
+                found.append(contentsOf: collectNestedWorkspaceURIs(
+                    in: slice,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    budget: &budget
+                ))
+            }
+        }
+        return found
+    }
+
+    private static func looksLikeCleanWorkspaceURI(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 8 else { return false }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return false
+            }
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("file:///") {
+            return true
+        }
+        if trimmed.hasPrefix("/") {
+            return lower.contains("/developer/")
+                || lower.contains("/desktop/projects/")
+                || lower.contains("/projects/")
+                || lower.contains("/workspace/")
+                || lower.contains("/workspaces/")
+                || lower.contains("/repos/")
+                || lower.contains("/src/")
+                || lower.hasPrefix("/users/")
+                || lower.hasPrefix("/home/")
+        }
+        return false
     }
 
     /// Scans printable UTF-8/ASCII runs in a binary blob for `file:///` URIs or `/Developer/` / `/Desktop/Projects/` paths.

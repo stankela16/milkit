@@ -32,17 +32,25 @@ public struct DashboardView: View {
         Array(state.snapshot.dailySeries.suffix(state.timeRange.dayCount))
     }
 
-    /// Explicit future quota reset dates so `TimelineView(.explicit)` transitions expired quotas cleanly at 0% idle CPU.
+    /// Explicit future quota reset & health-threshold dates so `TimelineView(.explicit)` transitions cleanly at 0% idle CPU.
     private var quotaWakeDates: [Date] {
         let now = Date()
         var dates: [Date] = []
-        dates.reserveCapacity(state.snapshot.quotas.count * 2)
+        dates.reserveCapacity(state.snapshot.quotas.count * 5)
         for q in state.snapshot.quotas {
             if let r = q.resetsAt, r > now {
                 dates.append(r.addingTimeInterval(1))
             }
             if let sr = q.secondaryResetsAt, sr > now {
                 dates.append(sr.addingTimeInterval(1))
+            }
+            if let fetched = q.fetchedAt {
+                for offset in [3_601.0, 172_801.0, 604_801.0] {
+                    let wake = fetched.addingTimeInterval(offset)
+                    if wake > now {
+                        dates.append(wake)
+                    }
+                }
             }
         }
         return dates.sorted()
@@ -236,7 +244,7 @@ public struct DashboardView: View {
 
     private var liveQuotasRailCard: some View {
         TimelineView(.explicit(quotaWakeDates)) { timeline in
-            let now = timeline.date
+            let now = max(timeline.date, Date())
             let quotas = state.snapshot.quotas
             let healths = quotas.map { $0.health(at: now) }
             let headerStatus: String = {
@@ -588,6 +596,7 @@ public struct DashboardView: View {
                     ) {
                         state.clearSelectedProject()
                     }
+                    .id(selectedName)
                     .transition(
                         reduceMotion
                             ? .opacity

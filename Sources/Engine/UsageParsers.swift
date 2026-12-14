@@ -91,7 +91,7 @@ public enum ProjectNormalizer {
         if isExactSystemTempRoot(lowerPath) {
             return "general"
         }
-        if isHardNoisePath(lowerPath, components: components, leafLower: leafLower) {
+        if isHardNoisePath(lowerPath, leafLower: leafLower) {
             return "general"
         }
         if isUnderSystemTemp(lowerPath) || isEphemeralSwarmWorktree(lowerPath, leafLower: leafLower) {
@@ -138,24 +138,56 @@ public enum ProjectNormalizer {
             || lower.contains("scratch-workspaces")
             || lower.contains("t3code-claude-title")
             || lower.contains("claude-title")
-            || lower.contains("-caches-")
-            || lower.hasSuffix("-caches") {
+            || lower.contains("-library-caches-")
+            || lower.hasSuffix("-library-caches") {
             return "general"
         }
 
-        let homeUserLower = RealHomeResolver.homeDirectory.lastPathComponent.lowercased()
+        let homeUserRaw = RealHomeResolver.homeDirectory.lastPathComponent.lowercased()
+        let homeUserSlug = homeUserRaw.replacingOccurrences(
+            of: #"[\s._]+"#,
+            with: "-",
+            options: .regularExpression
+        )
+        let homeUserVariants: [String] = homeUserSlug == homeUserRaw
+            ? [homeUserRaw]
+            : [homeUserSlug, homeUserRaw]
 
         // Bare home directory folder: -Users-<user> or -home-<user>
+        // Also determine the post-username search offset so usernames like "code" or "developer"
+        // or dotted usernames like "john.doe" (encoded as "john-doe") don't confuse marker matching.
+        var markerSearchStart = trimmed.startIndex
         if lower.hasPrefix("-users-") || lower.hasPrefix("-home-") {
             let prefixLen = lower.hasPrefix("-users-") ? 7 : 6
-            let afterUsers = String(trimmed.dropFirst(prefixLen))
+            let afterPrefixIdx = trimmed.index(trimmed.startIndex, offsetBy: prefixLen)
+            let afterUsers = String(trimmed[afterPrefixIdx...])
             let afterUsersLower = afterUsers.lowercased()
-            if afterUsersLower.isEmpty || afterUsersLower == homeUserLower || !afterUsers.contains("-") {
+            if afterUsersLower.isEmpty
+                || homeUserVariants.contains(afterUsersLower)
+                || !afterUsers.contains("-") {
                 return "general"
+            }
+            var matchedDashIdx: String.Index?
+            for variant in homeUserVariants {
+                if let matchRange = trimmed.range(
+                    of: variant + "-",
+                    options: [.caseInsensitive, .anchored],
+                    range: afterPrefixIdx..<trimmed.endIndex
+                ) {
+                    matchedDashIdx = trimmed.index(before: matchRange.upperBound)
+                    break
+                }
+            }
+            if let matchedDashIdx {
+                markerSearchStart = matchedDashIdx
+            } else if let dash = trimmed[afterPrefixIdx...].firstIndex(of: "-") {
+                markerSearchStart = dash
             }
         }
 
-        // Case-insensitive dev-root markers (longest/most-specific first)
+        // Case-insensitive dev-root markers: pick the EARLIEST (leftmost) marker after `-Users-<user>`
+        // (breaking ties by longest marker) so a project named `my-developer-portal` under `~/code`
+        // matches `-code-` instead of being hijacked by `-developer-`.
         let markers = [
             "-desktop-projects-",
             "-developer-",
@@ -167,28 +199,43 @@ public enum ProjectNormalizer {
             "-sites-",
             "-src-"
         ]
+        var bestMarker: (marker: String, range: Range<String.Index>)?
         for marker in markers {
-            if let range = trimmed.range(of: marker, options: .caseInsensitive) {
-                var tail = String(trimmed[range.upperBound...])
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                let tailLower = tail.lowercased()
-                for archivePrefix in ["_archive-", "archived-", "archive-"] {
-                    if tailLower.hasPrefix(archivePrefix) {
-                        tail = String(tail.dropFirst(archivePrefix.count))
-                        break
+            if let range = trimmed.range(
+                of: marker,
+                options: .caseInsensitive,
+                range: markerSearchStart..<trimmed.endIndex
+            ) {
+                if let current = bestMarker {
+                    if range.lowerBound < current.range.lowerBound
+                        || (range.lowerBound == current.range.lowerBound && marker.count > current.marker.count) {
+                        bestMarker = (marker, range)
                     }
+                } else {
+                    bestMarker = (marker, range)
                 }
-                if tail.isEmpty || archiveFolderNames.contains(tail.lowercased()) {
-                    return "general"
-                }
-                let normalizedTail = normalize(tail)
-                if marker == "-developer-",
-                   lower.hasPrefix("-users-\(homeUserLower)-developer-"),
-                   let matched = matchExistingDevDir(forSlug: normalizedTail) {
-                    return matched
-                }
-                return normalizedTail
             }
+        }
+        if let chosen = bestMarker {
+            var tail = String(trimmed[chosen.range.upperBound...])
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let tailLower = tail.lowercased()
+            for archivePrefix in ["_archive-", "archived-", "archive-"] {
+                if tailLower.hasPrefix(archivePrefix) {
+                    tail = String(tail.dropFirst(archivePrefix.count))
+                    break
+                }
+            }
+            if tail.isEmpty || archiveFolderNames.contains(tail.lowercased()) {
+                return "general"
+            }
+            let normalizedTail = normalize(tail)
+            if chosen.marker == "-developer-",
+               homeUserVariants.contains(where: { lower.hasPrefix("-users-\($0)-developer-") }),
+               let matched = matchExistingDevDir(forSlug: normalizedTail) {
+                return matched
+            }
+            return normalizedTail
         }
 
         // Bare dev-root folder with nothing after (e.g. -Users-alice-Developer)
@@ -204,9 +251,19 @@ public enum ProjectNormalizer {
         if lower.hasPrefix("-users-") || lower.hasPrefix("-home-") {
             let prefixLen = lower.hasPrefix("-users-") ? 7 : 6
             let afterUsers = String(trimmed.dropFirst(prefixLen))
+            var matchedRest: String?
+            for variant in homeUserVariants {
+                if let matchRange = afterUsers.range(
+                    of: variant + "-",
+                    options: [.caseInsensitive, .anchored]
+                ) {
+                    matchedRest = String(afterUsers[matchRange.upperBound...])
+                    break
+                }
+            }
             let rest: String
-            if afterUsers.lowercased().hasPrefix(homeUserLower + "-") {
-                rest = String(afterUsers.dropFirst(homeUserLower.count + 1))
+            if let matchedRest {
+                rest = matchedRest
             } else if let dash = afterUsers.firstIndex(of: "-") {
                 rest = String(afterUsers[afterUsers.index(after: dash)...])
             } else {
@@ -228,7 +285,7 @@ public enum ProjectNormalizer {
         return fallbackSlug
     }
 
-    public static func fromWorkspaceURI(_ rawURI: String) -> String? {
+    internal static func extractPath(fromWorkspaceURI rawURI: String) -> String? {
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -251,6 +308,11 @@ public enum ProjectNormalizer {
         }
 
         guard !decodedPath.isEmpty else { return nil }
+        return decodedPath
+    }
+
+    public static func fromWorkspaceURI(_ rawURI: String) -> String? {
+        guard let decodedPath = extractPath(fromWorkspaceURI: rawURI) else { return nil }
         return fromDirectoryPath(decodedPath)
     }
 
@@ -361,9 +423,14 @@ public enum ProjectNormalizer {
             || (lowerPath.contains("/worktrees/") && leafLower.hasPrefix("swarm-"))
     }
 
-    private static func isHardNoisePath(_ lowerPath: String, components: [String], leafLower: String) -> Bool {
-        if noiseLeafNames.contains(leafLower) { return true }
-        if components.contains(where: { $0.lowercased() == "caches" }) { return true }
+    private static func isHardNoisePath(_ lowerPath: String, leafLower: String) -> Bool {
+        if leafLower == "subagents" || leafLower == "tmp" || leafLower == "temp" { return true }
+        if lowerPath.contains("/library/caches/")
+            || lowerPath.hasSuffix("/library/caches")
+            || lowerPath.contains("/.cache/")
+            || lowerPath.hasSuffix("/.cache") {
+            return true
+        }
         if lowerPath.contains("scratch-workspaces")
             || lowerPath.contains("t3-caches")
             || lowerPath.contains("t3code-claude-title")
@@ -383,7 +450,14 @@ public enum ProjectNormalizer {
                components[idx + 1].lowercased() == "projects" {
                 projectIdx = idx + 2
             } else if devRootSingleNames.contains(compLower) {
-                projectIdx = idx + 1
+                // Anchor dev-root names under top-level / user / volume / Documents roots so
+                // subdirs like `<repo>/code` or `<repo>/sites/landing` don't hijack project identity.
+                let isAnchored = (idx == 0)
+                    || (idx == 1 && components[0].lowercased() == "opt")
+                    || (idx == 2 && ["users", "home", "volumes"].contains(components[0].lowercased()))
+                    || (idx == 3 && ["users", "home"].contains(components[0].lowercased())
+                        && ["desktop", "documents"].contains(components[2].lowercased()))
+                projectIdx = isAnchored ? (idx + 1) : nil
             } else if compLower == "src" {
                 // Treat `src` as a dev root when anchored under /Users/<user>/src, /home/<user>/src, /Volumes/<vol>/src, /opt/src, or /src
                 // so `<repo>/src/<subdir>` inside a custom repo doesn't misattribute to `<subdir>`.
@@ -654,12 +728,20 @@ public enum SafeReadOnlySQLite {
             // Orphan non-empty -wal without -shm: read via short-lived isolated temp copy.
             // Open temp copy RW (no ?mode=ro) so SQLite can recover WAL frames safely without touching the original DB.
             let tmp = fm.temporaryDirectory.appendingPathComponent("milkit-\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            try fm.createDirectory(
+                at: tmp,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             tempDir = tmp
             let dstDB = tmp.appendingPathComponent("db.sqlite")
             try fm.copyItem(atPath: dbPath, toPath: dstDB.path)
             if fm.fileExists(atPath: walPath) {
-                try? fm.copyItem(atPath: walPath, toPath: dstDB.path + "-wal")
+                try fm.copyItem(atPath: walPath, toPath: dstDB.path + "-wal")
+            } else {
+                // WAL vanished mid-copy (likely checkpointed); re-copy post-checkpoint main DB so no frames are missed.
+                try fm.removeItem(at: dstDB)
+                try fm.copyItem(atPath: dbPath, toPath: dstDB.path)
             }
             isTempCopy = true
             uri = "file:\(percentEncodePath(dstDB.path))"
@@ -689,16 +771,30 @@ public enum SafeReadOnlySQLite {
 
 public enum LocalDateFormatting {
     public static func dayAndHour(from date: Date) -> (day: String, hour: Int) {
-        var t = time_t(date.timeIntervalSince1970)
+        let rawInterval = date.timeIntervalSince1970
+        let safeInterval = rawInterval.isFinite ? min(max(rawInterval, -62_135_596_800), 253_402_300_799) : 0
+        var t = time_t(safeInterval)
         var local = tm()
         localtime_r(&t, &local)
-        let y = Int(local.tm_year) + 1900
+        let y = max(0, Int(local.tm_year) + 1900)
         let m = Int(local.tm_mon) + 1
         let d = Int(local.tm_mday)
         let h = Int(local.tm_hour)
-        // Fast ASCII YYYY-MM-DD without String(format:) overhead
-        let dayStr = "\(y)-\(m < 10 ? "0" : "")\(m)-\(d < 10 ? "0" : "")\(d)"
+        // Fast ASCII YYYY-MM-DD (4-digit zero-padded year) without String(format:) overhead
+        let yStr = y < 10 ? "000\(y)" : (y < 100 ? "00\(y)" : (y < 1000 ? "0\(y)" : "\(y)"))
+        let dayStr = "\(yStr)-\(m < 10 ? "0" : "")\(m)-\(d < 10 ? "0" : "")\(d)"
         return (dayStr, h)
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return isLeap ? 29 : 28
+        default: return 0
+        }
     }
 
     /// Zero-allocation fast ISO-8601 parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM|±HHMM)`), ~10,000x faster than allocating `ISO8601DateFormatter`.
@@ -731,38 +827,52 @@ public enum LocalDateFormatting {
             return fallbackParseISO8601(str)
         }
 
+        guard (1970...2100).contains(year),
+              (1...12).contains(month),
+              (1...daysInMonth(year: year, month: month)).contains(day),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...60).contains(second) else {
+            return nil
+        }
+
         var idx = 19
         var fracSeconds = 0.0
         if idx < bytes.count && bytes[idx] == 0x2E { // '.'
             idx += 1
+            let fracStart = idx
             var scale = 0.1
             while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 {
                 fracSeconds += Double(bytes[idx] - 0x30) * scale
                 scale *= 0.1
                 idx += 1
             }
+            guard idx > fracStart else { return nil }
+        }
+
+        // Require an explicit timezone indicator consuming all remaining bytes
+        guard idx < bytes.count else {
+            return fallbackParseISO8601(str)
         }
 
         var tzOffsetSeconds = 0
-        if idx < bytes.count {
-            let tz = bytes[idx]
-            if tz == 0x5A || tz == 0x7A { // 'Z' or 'z'
-                tzOffsetSeconds = 0
-            } else if (tz == 0x2B || tz == 0x2D), idx + 5 <= bytes.count { // '+' or '-'
-                let sign = (tz == 0x2B) ? 1 : -1
-                if let tzH = digits(idx + 1, 2) {
-                    let minStart = (bytes[idx + 3] == 0x3A) ? idx + 4 : idx + 3
-                    if minStart + 2 <= bytes.count, let tzM = digits(minStart, 2) {
-                        tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
-                    } else {
-                        return fallbackParseISO8601(str)
-                    }
-                } else {
-                    return fallbackParseISO8601(str)
-                }
-            } else {
+        let tz = bytes[idx]
+        if tz == 0x5A || tz == 0x7A { // 'Z' or 'z'
+            guard idx + 1 == bytes.count else { return nil }
+            tzOffsetSeconds = 0
+        } else if (tz == 0x2B || tz == 0x2D), idx + 5 <= bytes.count { // '+' or '-'
+            let sign = (tz == 0x2B) ? 1 : -1
+            guard let tzH = digits(idx + 1, 2) else {
                 return fallbackParseISO8601(str)
             }
+            let minStart = (bytes[idx + 3] == 0x3A) ? idx + 4 : idx + 3
+            guard minStart + 2 == bytes.count, let tzM = digits(minStart, 2) else {
+                return fallbackParseISO8601(str)
+            }
+            guard tzH <= 23, tzM <= 59 else { return nil }
+            tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+        } else {
+            return fallbackParseISO8601(str)
         }
 
         var t = tm()
@@ -773,6 +883,7 @@ public enum LocalDateFormatting {
         t.tm_min = Int32(minute)
         t.tm_sec = Int32(second)
         let utcSec = timegm(&t)
+        guard utcSec != -1 else { return nil }
         return Date(timeIntervalSince1970: Double(utcSec - tzOffsetSeconds) + fracSeconds)
     }
 
@@ -963,21 +1074,16 @@ public enum AntigravityProjectMapLoader {
 
         if !geminiProjectsByPath.isEmpty {
             for rawURI in arr {
-                let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let fsPath: String
-                if trimmed.lowercased().hasPrefix("file://") {
-                    if let url = URL(string: trimmed), url.isFileURL {
-                        fsPath = url.path(percentEncoded: false)
-                    } else {
-                        fsPath = String(trimmed.dropFirst("file://".count)).removingPercentEncoding ?? ""
-                    }
-                } else if trimmed.hasPrefix("/") {
-                    fsPath = trimmed.removingPercentEncoding ?? trimmed
+                guard let rawPath = ProjectNormalizer.extractPath(fromWorkspaceURI: rawURI) else { continue }
+                let expanded: String
+                if rawPath == "~" {
+                    expanded = RealHomeResolver.homeDirectory.path
+                } else if rawPath.hasPrefix("~/") {
+                    expanded = RealHomeResolver.homeDirectory.path + String(rawPath.dropFirst(1))
                 } else {
-                    continue
+                    expanded = rawPath
                 }
-                var std = URL(fileURLWithPath: fsPath).standardizedFileURL.path
+                var std = URL(fileURLWithPath: expanded).standardizedFileURL.path
                 while std.count > 1 && std.hasSuffix("/") { std.removeLast() }
                 if let mapped = geminiProjectsByPath[std], mapped != "general" {
                     return mapped
@@ -1049,8 +1155,25 @@ public enum ClaudeJSONLParser {
         let message: MessageDTO?
     }
 
+    private struct CachedProjectState: Sendable {
+        let inode: Int64
+        let byteOffset: Int64
+        let pinnedProject: String?
+    }
+
+    private static let projectCache = OSAllocatedUnfairLock<[String: CachedProjectState]>(initialState: [:])
+    private static let headProjectScanLimit: Int64 = 64 * 1024
+
     private static let needleUsage: [UInt8] = Array("\"usage\"".utf8)
     private static let needleAssistant: [UInt8] = Array("\"assistant\"".utf8)
+
+    @inline(__always)
+    private static func safeMtimeNs(_ ts: timespec) -> Int64 {
+        let (secNs, overflow1) = Int64(ts.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        if overflow1 { return ts.tv_sec >= 0 ? Int64.max : Int64.min }
+        let (total, overflow2) = secNs.addingReportingOverflow(Int64(ts.tv_nsec))
+        return overflow2 ? (secNs >= 0 ? Int64.max : Int64.min) : total
+    }
 
     public static func parseIncremental(
         fileURL: URL,
@@ -1058,11 +1181,11 @@ public enum ClaudeJSONLParser {
     ) -> (records: [UsageRecord], cursor: FileCursor)? {
         let path = fileURL.path
         var st = stat()
-        guard stat(path, &st) == 0 else { return nil }
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
 
         let fileSize = Int64(st.st_size)
         let inode = Int64(st.st_ino)
-        let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        let mtimeNs = safeMtimeNs(st.st_mtimespec)
         let mtime = Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))
 
         var startOffset: Int64 = 0
@@ -1077,15 +1200,26 @@ public enum ClaudeJSONLParser {
 
         guard let fp = fopen(path, "rb") else { return nil }
         defer { fclose(fp) }
-        if startOffset > 0 {
-            guard fseeko(fp, off_t(startOffset), SEEK_SET) == 0 else { return nil }
-        }
 
         let (projectDirName, fallbackSessionStem) = resolveClaudeFolderAndSession(for: fileURL)
         let folderProject = projectDirName.map(ProjectNormalizer.fromClaudeFolderName) ?? "general"
         let decoder = JSONDecoder()
 
         var pinnedSessionProject: String?
+        if startOffset > 0 {
+            if let cached = projectCache.withLock({ $0[path] }),
+               cached.inode == inode,
+               cached.byteOffset <= startOffset {
+                pinnedSessionProject = cached.pinnedProject
+            } else {
+                pinnedSessionProject = recoverPinnedProjectFromHead(
+                    fp: fp,
+                    limit: min(startOffset, headProjectScanLimit),
+                    decoder: decoder
+                )
+            }
+            guard fseeko(fp, off_t(startOffset), SEEK_SET) == 0 else { return nil }
+        }
         var records: [UsageRecord] = []
         var consumedOffset = startOffset
         var lineBuf: UnsafeMutablePointer<CChar>?
@@ -1130,14 +1264,11 @@ public enum ClaudeJSONLParser {
             let inTok = max(0, usage.input_tokens ?? 0)
             let outTok = max(0, usage.output_tokens ?? 0)
             let crTok = max(0, usage.cache_read_input_tokens ?? 0)
+            let rawCC = max(0, usage.cache_creation_input_tokens ?? 0)
             let cc1h = max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0)
-            let cc5m: Int64
-            if let explicit5m = usage.cache_creation?.ephemeral_5m_input_tokens {
-                cc5m = max(0, explicit5m)
-            } else {
-                cc5m = max(0, max(0, usage.cache_creation_input_tokens ?? 0) - cc1h)
-            }
-            let ccTotal = max(max(0, usage.cache_creation_input_tokens ?? 0), cc5m + cc1h)
+            let explicit5m = max(0, usage.cache_creation?.ephemeral_5m_input_tokens ?? 0)
+            let cc5m = max(explicit5m, max(0, rawCC - cc1h))
+            let ccTotal = max(rawCC, cc5m + cc1h)
             guard inTok > 0 || outTok > 0 || crTok > 0 || ccTotal > 0 else { continue }
 
             let msgId = msg.id ?? ""
@@ -1214,7 +1345,52 @@ public enum ClaudeJSONLParser {
             lastGenIdx: -1,
             mtimeNs: mtimeNs
         )
+
+        let cachedState = CachedProjectState(
+            inode: inode,
+            byteOffset: consumedOffset,
+            pinnedProject: pinnedSessionProject
+        )
+        projectCache.withLock { cache in
+            if cache.count >= 512 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[path] = cachedState
+        }
+
         return (records, newCursor)
+    }
+
+    private static func recoverPinnedProjectFromHead(
+        fp: UnsafeMutablePointer<FILE>,
+        limit: Int64,
+        decoder: JSONDecoder
+    ) -> String? {
+        guard limit > 0, fseeko(fp, 0, SEEK_SET) == 0 else { return nil }
+        var buf: UnsafeMutablePointer<CChar>?
+        var cap: Int = 0
+        defer { if let buf { free(buf) } }
+
+        var pos: Int64 = 0
+        while pos < limit {
+            let len = getline(&buf, &cap, fp)
+            if len <= 0 { break }
+            pos += Int64(len)
+            guard let ptr = buf else { break }
+            let hasUsage = needleUsage.withUnsafeBytes { memmem(ptr, len, $0.baseAddress, $0.count) != nil }
+            guard hasUsage else { continue }
+            let hasAssistant = needleAssistant.withUnsafeBytes { memmem(ptr, len, $0.baseAddress, $0.count) != nil }
+            guard hasAssistant else { continue }
+            let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
+            guard let dto = try? decoder.decode(ClaudeLineDTO.self, from: data),
+                  dto.type == "assistant",
+                  dto.message?.usage != nil,
+                  let cwd = dto.cwd,
+                  let proj = ProjectNormalizer.fromDirectoryPath(cwd),
+                  proj != "general" else { continue }
+            return proj
+        }
+        return nil
     }
 
     /// Walks up parent directories until finding the folder whose parent is literally `"projects"`
@@ -1278,6 +1454,20 @@ public enum ClaudeJSONLParser {
 
 /// Incremental read-only parser for Antigravity `conversations/*.db`.
 public enum AntigravityDBParser {
+    @inline(__always)
+    private static func safeMtimeNs(_ ts: timespec) -> Int64 {
+        let (secNs, overflow1) = Int64(ts.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        if overflow1 { return ts.tv_sec >= 0 ? Int64.max : Int64.min }
+        let (total, overflow2) = secNs.addingReportingOverflow(Int64(ts.tv_nsec))
+        return overflow2 ? (secNs >= 0 ? Int64.max : Int64.min) : total
+    }
+
+    private static func isMissingTableError(db: OpaquePointer, rc: Int32) -> Bool {
+        guard rc == SQLITE_ERROR, let cMsg = sqlite3_errmsg(db) else { return false }
+        let msg = String(cString: cMsg).lowercased()
+        return msg.contains("no such table") || msg.contains("no such column")
+    }
+
     public static func parseIncremental(
         dbURL: URL,
         sourceName: String,
@@ -1288,10 +1478,10 @@ public enum AntigravityDBParser {
         var dbSt = stat()
         guard stat(path, &dbSt) == 0 else { return nil }
         let inode = Int64(dbSt.st_ino)
-        let dbMtimeNs = Int64(dbSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(dbSt.st_mtimespec.tv_nsec)
+        let dbMtimeNs = safeMtimeNs(dbSt.st_mtimespec)
         var walSt = stat()
         let walMtimeNs: Int64 = (stat(path + "-wal", &walSt) == 0)
-            ? (Int64(walSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(walSt.st_mtimespec.tv_nsec))
+            ? safeMtimeNs(walSt.st_mtimespec)
             : dbMtimeNs
         let mtimeNs = max(dbMtimeNs, walMtimeNs)
         let effectiveMtime = Date(timeIntervalSince1970: Double(mtimeNs) / 1_000_000_000.0)
@@ -1311,7 +1501,9 @@ public enum AntigravityDBParser {
         do {
             try SafeReadOnlySQLite.withConnection(to: path) { db in
                 // 1. Scan all gen_metadata rows to rebuild full enumToSlug / responseToSlug model caches
-                //    (preventing incremental model-1319 / model-1533 loss), while only emitting usage records for idx > lastGen.
+                //    (preventing incremental model-1319 / model-1533 loss), while only emitting usage records for
+                //    idx > lastGen (plus re-checking idx == lastGen so streaming token updates to the latest row
+                //    are captured monotonically, and never advancing maxGenIdx past trailing empty/in-progress rows).
                 var responseToSlug: [String: String] = [:]
                 var enumToSlug: [UInt64: String] = [:]
                 var genEntries: [(idx: Int64, decoded: AntigravityGenDecoded)] = []
@@ -1320,110 +1512,132 @@ public enum AntigravityDBParser {
 
                 var stmt: OpaquePointer?
                 let genSQL = "SELECT idx, data FROM gen_metadata ORDER BY idx ASC"
-                if sqlite3_prepare_v2(db, genSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                let genPrepRC = sqlite3_prepare_v2(db, genSQL, -1, &stmt, nil)
+                if genPrepRC == SQLITE_OK, let s = stmt {
                     defer { sqlite3_finalize(s) }
-                    while sqlite3_step(s) == SQLITE_ROW {
+                    var stepRC = sqlite3_step(s)
+                    while stepRC == SQLITE_ROW {
                         let idx = sqlite3_column_int64(s, 0)
-                        if idx > maxGenIdx { maxGenIdx = idx }
-                        guard let ptr = sqlite3_column_blob(s, 1) else { continue }
-                        let len = Int(sqlite3_column_bytes(s, 1))
-                        guard len > 0 else { continue }
-                        let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
-                        let decoded = AntigravityBlobDecoder.decodeGenMetadata(blobData)
-                        if !decoded.modelSlug.isEmpty {
-                            if decoded.modelEnum > 0 { enumToSlug[decoded.modelEnum] = decoded.modelSlug }
-                            if let uEnum = decoded.usage?.modelEnum, uEnum > 0 { enumToSlug[uEnum] = decoded.modelSlug }
-                            if let key = decoded.usage?.stableKey { responseToSlug[key] = decoded.modelSlug }
-                        }
-                        if resolvedProject == "general" {
-                            if let pid = decoded.parentCascadeId, seenCascadeIds.insert(pid).inserted {
-                                genCascadeIds.append(pid)
+                        if let ptr = sqlite3_column_blob(s, 1) {
+                            let len = Int(sqlite3_column_bytes(s, 1))
+                            if len > 0 {
+                                let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
+                                let decoded = AntigravityBlobDecoder.decodeGenMetadata(blobData)
+                                if !decoded.modelSlug.isEmpty {
+                                    if decoded.modelEnum > 0 { enumToSlug[decoded.modelEnum] = decoded.modelSlug }
+                                    if let uEnum = decoded.usage?.modelEnum, uEnum > 0 { enumToSlug[uEnum] = decoded.modelSlug }
+                                    if let key = decoded.usage?.stableKey { responseToSlug[key] = decoded.modelSlug }
+                                }
+                                if resolvedProject == "general" {
+                                    if let pid = decoded.parentCascadeId, seenCascadeIds.insert(pid).inserted {
+                                        genCascadeIds.append(pid)
+                                    }
+                                    if let rid = decoded.rootCascadeId, seenCascadeIds.insert(rid).inserted {
+                                        genCascadeIds.append(rid)
+                                    }
+                                }
+                                if decoded.usage != nil {
+                                    if idx > maxGenIdx { maxGenIdx = idx }
+                                    if idx > lastGen || (lastGen >= 0 && idx == lastGen) {
+                                        genEntries.append((idx, decoded))
+                                    }
+                                }
                             }
-                            if let rid = decoded.rootCascadeId, seenCascadeIds.insert(rid).inserted {
-                                genCascadeIds.append(rid)
-                            }
                         }
-                        if idx > lastGen && decoded.usage != nil {
-                            genEntries.append((idx, decoded))
-                        }
+                        stepRC = sqlite3_step(s)
                     }
+                    guard stepRC == SQLITE_DONE else {
+                        throw NSError(domain: "AntigravityDBParser", code: Int(stepRC))
+                    }
+                } else if !isMissingTableError(db: db, rc: genPrepRC) {
+                    throw NSError(domain: "AntigravityDBParser", code: Int(genPrepRC))
                 }
 
                 // 1b. Fallback project resolution directly from DB metadata when projectMap[convId] is missing/"general"
                 if resolvedProject == "general" {
-                    resolvedProject = resolveFallbackProject(
+                    resolvedProject = try resolveFallbackProject(
                         db: db,
                         genCascadeIds: genCascadeIds,
                         projectMap: projectMap
                     ) ?? "general"
                 }
 
-                // 2. Read steps (new or unfinished status != 3) for accurate timestamps + usage.
-                //    Advance maxFinalStep ONLY across contiguous finalized (status == 3) step indices starting from lastStep + 1.
+                // 2. Read steps (new or still in-progress status < 3) for accurate timestamps + usage.
+                //    Advance maxFinalStep across contiguous terminal rows (status >= 3: done/error/cancelled)
+                //    without requiring zero-based/gapless indices so sparse or failed steps never freeze the watermark.
                 var stepTimestamps: [Int: Date] = [:]
                 var seenResponseKeys = Set<String>()
                 var canAdvanceWatermark = true
                 stmt = nil
-                let stepSQL = "SELECT idx, status, metadata FROM steps WHERE (idx > ? OR status != 3) ORDER BY idx ASC"
-                if sqlite3_prepare_v2(db, stepSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                let stepSQL = "SELECT idx, status, metadata FROM steps WHERE (idx > ? OR status < 3) ORDER BY idx ASC"
+                let stepPrepRC = sqlite3_prepare_v2(db, stepSQL, -1, &stmt, nil)
+                if stepPrepRC == SQLITE_OK, let s = stmt {
                     defer { sqlite3_finalize(s) }
                     sqlite3_bind_int64(s, 1, lastStep)
-                    while sqlite3_step(s) == SQLITE_ROW {
+                    var stepRC = sqlite3_step(s)
+                    while stepRC == SQLITE_ROW {
                         let idx = sqlite3_column_int64(s, 0)
                         let status = sqlite3_column_int(s, 1)
                         if idx > lastStep {
-                            if canAdvanceWatermark && status == 3 && idx == maxFinalStep + 1 {
+                            if canAdvanceWatermark && status >= 3 {
                                 maxFinalStep = idx
                             } else {
                                 canAdvanceWatermark = false
                             }
                         }
 
-                        guard let ptr = sqlite3_column_blob(s, 2) else { continue }
-                        let len = Int(sqlite3_column_bytes(s, 2))
-                        guard len > 0 else { continue }
+                        if let ptr = sqlite3_column_blob(s, 2) {
+                            let len = Int(sqlite3_column_bytes(s, 2))
+                            if len > 0 {
+                                let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
+                                let decoded = AntigravityBlobDecoder.decodeStepMetadata(blobData)
+                                if let ts = decoded.timestamp {
+                                    stepTimestamps[Int(idx)] = ts
+                                }
+                                if let u = decoded.usage, u.hasTokens {
+                                    let stableKey = u.stableKey ?? "step:\(convId):\(idx)"
+                                    seenResponseKeys.insert(stableKey)
+                                    let mEnum = u.modelEnum > 0 ? u.modelEnum : decoded.modelEnum
+                                    let rawModel = responseToSlug[stableKey]
+                                        ?? enumToSlug[mEnum]
+                                        ?? PricingCatalog.modelSlug(forEnum: mEnum)
+                                    let pricing = PricingCatalog.pricing(for: rawModel)
+                                    let (cost, saved) = pricing.computeCost(
+                                        input: u.inputTokens,
+                                        output: u.outputTokens,
+                                        cacheRead: u.cacheReadTokens,
+                                        cacheCreate: u.cacheCreateTokens
+                                    )
+                                    let ts = decoded.timestamp ?? effectiveMtime
+                                    let (day, hour) = LocalDateFormatting.dayAndHour(from: ts)
 
-                        let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
-                        let decoded = AntigravityBlobDecoder.decodeStepMetadata(blobData)
-                        if let ts = decoded.timestamp {
-                            stepTimestamps[Int(idx)] = ts
+                                    records.append(UsageRecord(
+                                        dedupeKey: "agy:\(stableKey)",
+                                        day: day,
+                                        hour: hour,
+                                        provider: ProviderKind.antigravity.rawValue,
+                                        source: sourceName,
+                                        model: pricing.canonicalName,
+                                        project: resolvedProject,
+                                        sessionId: "agy:\(convId)",
+                                        inputTokens: u.inputTokens,
+                                        outputTokens: u.outputTokens,
+                                        cacheReadTokens: u.cacheReadTokens,
+                                        cacheCreateTokens: u.cacheCreateTokens,
+                                        costUSD: cost,
+                                        cacheSavedUSD: saved,
+                                        isEstimated: pricing.isEstimated
+                                    ))
+                                }
+                            }
                         }
-                        guard let u = decoded.usage, u.hasTokens else { continue }
-
-                        let stableKey = u.stableKey ?? "step:\(convId):\(idx)"
-                        seenResponseKeys.insert(stableKey)
-                        let mEnum = u.modelEnum > 0 ? u.modelEnum : decoded.modelEnum
-                        let rawModel = responseToSlug[stableKey]
-                            ?? enumToSlug[mEnum]
-                            ?? PricingCatalog.modelSlug(forEnum: mEnum)
-                        let pricing = PricingCatalog.pricing(for: rawModel)
-                        let (cost, saved) = pricing.computeCost(
-                            input: u.inputTokens,
-                            output: u.outputTokens,
-                            cacheRead: u.cacheReadTokens,
-                            cacheCreate: u.cacheCreateTokens
-                        )
-                        let ts = decoded.timestamp ?? effectiveMtime
-                        let (day, hour) = LocalDateFormatting.dayAndHour(from: ts)
-
-                        records.append(UsageRecord(
-                            dedupeKey: "agy:\(stableKey)",
-                            day: day,
-                            hour: hour,
-                            provider: ProviderKind.antigravity.rawValue,
-                            source: sourceName,
-                            model: pricing.canonicalName,
-                            project: resolvedProject,
-                            sessionId: "agy:\(convId)",
-                            inputTokens: u.inputTokens,
-                            outputTokens: u.outputTokens,
-                            cacheReadTokens: u.cacheReadTokens,
-                            cacheCreateTokens: u.cacheCreateTokens,
-                            costUSD: cost,
-                            cacheSavedUSD: saved,
-                            isEstimated: pricing.isEstimated
-                        ))
+                        stepRC = sqlite3_step(s)
                     }
+                    guard stepRC == SQLITE_DONE else {
+                        throw NSError(domain: "AntigravityDBParser", code: Int(stepRC))
+                    }
+                } else if !isMissingTableError(db: db, rc: stepPrepRC) {
+                    throw NSError(domain: "AntigravityDBParser", code: Int(stepPrepRC))
                 }
 
                 // 3. Emit any new gen_metadata usages not already captured from steps.
@@ -1457,20 +1671,23 @@ public enum AntigravityDBParser {
                         } else {
                             if !preparedStepLookup {
                                 preparedStepLookup = true
-                                _ = sqlite3_prepare_v2(
+                                let lookupRC = sqlite3_prepare_v2(
                                     db,
                                     "SELECT metadata FROM steps WHERE idx = ? AND metadata IS NOT NULL",
                                     -1,
                                     &stepLookupStmt,
                                     nil
                                 )
+                                if lookupRC != SQLITE_OK && !isMissingTableError(db: db, rc: lookupRC) {
+                                    throw NSError(domain: "AntigravityDBParser", code: Int(lookupRC))
+                                }
                             }
                             if let lookup = stepLookupStmt {
                                 sqlite3_reset(lookup)
                                 sqlite3_clear_bindings(lookup)
                                 sqlite3_bind_int64(lookup, 1, Int64(targetIdx))
-                                if sqlite3_step(lookup) == SQLITE_ROW,
-                                   let ptr = sqlite3_column_blob(lookup, 0) {
+                                let rc = sqlite3_step(lookup)
+                                if rc == SQLITE_ROW, let ptr = sqlite3_column_blob(lookup, 0) {
                                     let len = Int(sqlite3_column_bytes(lookup, 0))
                                     if len > 0 {
                                         let blobData = Data(
@@ -1483,6 +1700,8 @@ public enum AntigravityDBParser {
                                             stepTs = fetchedTs
                                         }
                                     }
+                                } else if rc != SQLITE_DONE && rc != SQLITE_ROW {
+                                    throw NSError(domain: "AntigravityDBParser", code: Int(rc))
                                 }
                             }
                         }
@@ -1529,7 +1748,7 @@ public enum AntigravityDBParser {
         db: OpaquePointer,
         genCascadeIds: [String],
         projectMap: [String: String]
-    ) -> String? {
+    ) throws -> String? {
         // 1. Check root_cascade_id / parent_cascade_id extracted from gen_metadata
         for cid in genCascadeIds {
             if let proj = projectMap[cid], proj != "general" {
@@ -1539,42 +1758,62 @@ public enum AntigravityDBParser {
 
         // 2. Check parent_references table for parent/root cascade IDs in projectMap
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT data FROM parent_references", -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+        let parentPrepRC = sqlite3_prepare_v2(db, "SELECT data FROM parent_references", -1, &stmt, nil)
+        if parentPrepRC == SQLITE_OK, let s = stmt {
             defer { sqlite3_finalize(s) }
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let ptr = sqlite3_column_blob(s, 0) else { continue }
-                let len = Int(sqlite3_column_bytes(s, 0))
-                guard len > 0 else { continue }
-                let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
-                for cid in AntigravityBlobDecoder.decodeParentReferenceIds(blobData) {
-                    if let proj = projectMap[cid], proj != "general" {
-                        return proj
+            var stepRC = sqlite3_step(s)
+            while stepRC == SQLITE_ROW {
+                if let ptr = sqlite3_column_blob(s, 0) {
+                    let len = Int(sqlite3_column_bytes(s, 0))
+                    if len > 0 {
+                        let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
+                        for cid in AntigravityBlobDecoder.decodeParentReferenceIds(blobData) {
+                            if let proj = projectMap[cid], proj != "general" {
+                                return proj
+                            }
+                        }
                     }
                 }
+                stepRC = sqlite3_step(s)
             }
+            guard stepRC == SQLITE_DONE else {
+                throw NSError(domain: "AntigravityDBParser", code: Int(stepRC))
+            }
+        } else if !isMissingTableError(db: db, rc: parentPrepRC) {
+            throw NSError(domain: "AntigravityDBParser", code: Int(parentPrepRC))
         }
 
         // 3. Check trajectory_metadata_blob for workspace URIs/paths and parent cascade IDs
         stmt = nil
-        if sqlite3_prepare_v2(db, "SELECT data FROM trajectory_metadata_blob", -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+        let trajPrepRC = sqlite3_prepare_v2(db, "SELECT data FROM trajectory_metadata_blob", -1, &stmt, nil)
+        if trajPrepRC == SQLITE_OK, let s = stmt {
             defer { sqlite3_finalize(s) }
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let ptr = sqlite3_column_blob(s, 0) else { continue }
-                let len = Int(sqlite3_column_bytes(s, 0))
-                guard len > 0 else { continue }
-                let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
-                let meta = AntigravityBlobDecoder.decodeTrajectoryMetadata(blobData)
-                for cid in meta.cascadeIds {
-                    if let proj = projectMap[cid], proj != "general" {
-                        return proj
+            var stepRC = sqlite3_step(s)
+            while stepRC == SQLITE_ROW {
+                if let ptr = sqlite3_column_blob(s, 0) {
+                    let len = Int(sqlite3_column_bytes(s, 0))
+                    if len > 0 {
+                        let blobData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
+                        let meta = AntigravityBlobDecoder.decodeTrajectoryMetadata(blobData)
+                        for cid in meta.cascadeIds {
+                            if let proj = projectMap[cid], proj != "general" {
+                                return proj
+                            }
+                        }
+                        for uri in meta.workspaceURIs {
+                            if let proj = ProjectNormalizer.fromWorkspaceURI(uri), proj != "general" {
+                                return proj
+                            }
+                        }
                     }
                 }
-                for uri in meta.workspaceURIs {
-                    if let proj = ProjectNormalizer.fromWorkspaceURI(uri), proj != "general" {
-                        return proj
-                    }
-                }
+                stepRC = sqlite3_step(s)
             }
+            guard stepRC == SQLITE_DONE else {
+                throw NSError(domain: "AntigravityDBParser", code: Int(stepRC))
+            }
+        } else if !isMissingTableError(db: db, rc: trajPrepRC) {
+            throw NSError(domain: "AntigravityDBParser", code: Int(trajPrepRC))
         }
 
         return nil

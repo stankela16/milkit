@@ -76,7 +76,7 @@ public struct SettingsView: View {
                         .monospacedDigit()
                         .frame(width: 34, alignment: .trailing)
                     Button("Test") {
-                        SoundEngine.shared.play(.morph3D, force: true)
+                        SoundEngine.shared.play(.morph3D, bypassRateLimit: true, ignoreMute: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

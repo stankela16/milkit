@@ -49,7 +49,9 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
     private let hostingView: OverlayHostingView<DesktopWidgetView>
     private let state: AppState
     private var isUsingSolidFallback = false
-    private var saveFrameTask: Task<Void, Never>?
+    nonisolated(unsafe) private var saveFrameTask: Task<Void, Never>?
+    nonisolated(unsafe) private var accessibilityObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
 
     private enum DefaultsKey {
         static let originX = "milkit.panel.originX"
@@ -126,7 +128,7 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
         applyAppearance(state.appearanceOverride)
         applyLockPosition(state.widgetLockPosition)
 
-        NSWorkspace.shared.notificationCenter.addObserver(
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
             queue: .main
@@ -134,6 +136,26 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
             Task { @MainActor [weak self] in
                 self?.syncTransparencyPreferenceIfNeeded()
             }
+        }
+
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensurePanelOnScreen()
+            }
+        }
+    }
+
+    deinit {
+        saveFrameTask?.cancel()
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
         }
     }
 
@@ -164,15 +186,15 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
 
     /// Resizes smoothly while keeping the widget's top-right anchor stable on the desktop.
     public func applySizePreset(_ preset: WidgetSizePreset) {
+        guard !state.widgetLockPosition else { return }
         let targetSize = preset.dimensions
         let current = panel.frame
         let newX = current.maxX - targetSize.width
         let newY = current.maxY - targetSize.height
         var target = NSRect(x: newX, y: newY, width: targetSize.width, height: targetSize.height)
 
-        if let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
-            target.origin.x = min(max(target.origin.x, visible.minX + 12), visible.maxX - target.width - 12)
-            target.origin.y = min(max(target.origin.y, visible.minY + 12), visible.maxY - target.height - 12)
+        if let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame {
+            target = Self.clampedFrame(target, within: visible, margin: 12)
         }
 
         panel.setFrame(target, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -275,10 +297,42 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
         solidContainer.autoresizingMask = [.width, .height]
         solidContainer.applyResolvedColors(using: panel.effectiveAppearance)
 
+        // Detach hostingView from NSGlassEffectView.contentView before reparenting so toggling
+        // Reduce Transparency back OFF never hits a same-pointer no-op leaving the panel blank.
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let g = glassView as? NSGlassEffectView {
+            g.contentView = nil
+        }
+        #endif
         hostingView.removeFromSuperview()
         hostingView.frame = solidContainer.bounds
         solidContainer.addSubview(hostingView)
         panel.contentView = solidContainer
+    }
+
+    public func flushFrameSave() {
+        guard saveFrameTask != nil else { return }
+        saveFrameTask?.cancel()
+        saveFrameTask = nil
+        Self.persistFrame(panel.frame)
+    }
+
+    private func ensurePanelOnScreen() {
+        let current = panel.frame
+        if let screen = Self.bestScreen(for: current) {
+            let clamped = Self.clampedFrame(current, within: screen.visibleFrame, margin: 0)
+            if clamped != current {
+                panel.setFrame(clamped, display: true, animate: false)
+                scheduleFrameSave()
+            }
+            return
+        }
+        guard let fallbackVisible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+            return
+        }
+        let clamped = Self.clampedFrame(current, within: fallbackVisible, margin: 12)
+        panel.setFrame(clamped, display: true, animate: false)
+        scheduleFrameSave()
     }
 
     public func windowDidMove(_ notification: Notification) {
@@ -292,38 +346,75 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
     private func scheduleFrameSave() {
         let frame = panel.frame
         saveFrameTask?.cancel()
-        saveFrameTask = Task { @MainActor in
+        saveFrameTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            let ud = UserDefaults.standard
-            ud.set(frame.origin.x, forKey: DefaultsKey.originX)
-            ud.set(frame.origin.y, forKey: DefaultsKey.originY)
-            ud.set(frame.size.width, forKey: DefaultsKey.width)
-            ud.set(frame.size.height, forKey: DefaultsKey.height)
+            self?.saveFrameTask = nil
+            Self.persistFrame(frame)
         }
     }
 
+    private static func persistFrame(_ frame: NSRect) {
+        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.size.width.isFinite, frame.size.height.isFinite else {
+            return
+        }
+        let ud = UserDefaults.standard
+        ud.set(frame.origin.x, forKey: DefaultsKey.originX)
+        ud.set(frame.origin.y, forKey: DefaultsKey.originY)
+        ud.set(frame.size.width, forKey: DefaultsKey.width)
+        ud.set(frame.size.height, forKey: DefaultsKey.height)
+    }
+
+    private static func clampedFrame(_ frame: NSRect, within visible: NSRect, margin: CGFloat) -> NSRect {
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - frame.width - margin)
+        let minY = visible.minY + margin
+        let maxY = max(minY, visible.maxY - frame.height - margin)
+        let x = min(max(frame.origin.x, minX), maxX)
+        let y = min(max(frame.origin.y, minY), maxY)
+        return NSRect(x: x, y: y, width: frame.width, height: frame.height)
+    }
+
+    private static func bestScreen(for candidate: NSRect) -> NSScreen? {
+        var best: (screen: NSScreen, area: CGFloat)?
+        for screen in NSScreen.screens {
+            let inter = screen.visibleFrame.intersection(candidate)
+            guard !inter.isNull, inter.width >= 80, inter.height >= 80 else { continue }
+            let area = inter.width * inter.height
+            if area > (best?.area ?? 0) {
+                best = (screen, area)
+            }
+        }
+        return best?.screen
+    }
+
     private static func restoredFrame() -> NSRect {
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1470, height: 920)
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1470, height: 920)
         let ud = UserDefaults.standard
 
         let savedW = ud.double(forKey: DefaultsKey.width)
         let savedH = ud.double(forKey: DefaultsKey.height)
-        let width = (savedW >= minWidgetSize.width && savedW <= maxWidgetSize.width) ? savedW : defaultWidgetSize.width
-        let height = (savedH >= minWidgetSize.height && savedH <= maxWidgetSize.height) ? savedH : defaultWidgetSize.height
+        let width = (savedW.isFinite && savedW >= minWidgetSize.width && savedW <= maxWidgetSize.width)
+            ? savedW : defaultWidgetSize.width
+        let height = (savedH.isFinite && savedH >= minWidgetSize.height && savedH <= maxWidgetSize.height)
+            ? savedH : defaultWidgetSize.height
         let size = NSSize(width: width, height: height)
 
         if ud.object(forKey: DefaultsKey.originX) != nil && ud.object(forKey: DefaultsKey.originY) != nil {
             let x = ud.double(forKey: DefaultsKey.originX)
             let y = ud.double(forKey: DefaultsKey.originY)
-            let candidate = NSRect(origin: NSPoint(x: x, y: y), size: size)
-            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(candidate) }) {
-                return candidate
+            if x.isFinite && y.isFinite {
+                let candidate = NSRect(origin: NSPoint(x: x, y: y), size: size)
+                if let matchingScreen = bestScreen(for: candidate) {
+                    return clampedFrame(candidate, within: matchingScreen.visibleFrame, margin: 0)
+                }
             }
         }
         // Default: top-right corner of desktop with crisp 24pt HIG margin
         let x = screenFrame.maxX - size.width - 24
         let y = screenFrame.maxY - size.height - 24
-        return NSRect(x: x, y: y, width: size.width, height: size.height)
+        return clampedFrame(NSRect(x: x, y: y, width: size.width, height: size.height), within: screenFrame, margin: 12)
     }
 }

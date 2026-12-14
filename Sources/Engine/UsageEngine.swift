@@ -11,9 +11,18 @@ public actor UsageEngine {
     private var projectMap: [String: String] = [:]
     private var lastSummaryFingerprint: UInt64 = 0
     private var watcher: FSEventsWatcher?
-    private var onSnapshot: (@Sendable (_ dashboard: UsageSnapshot, _ widget: UsageSnapshot, _ spendDelta: SpendDeltaEvent?) -> Void)?
+    private var claudeQuotaWatcher: SingleFileRenameWatcher?
+    private var onSnapshot: (@Sendable (
+        _ dashboard: UsageSnapshot,
+        _ widget: UsageSnapshot,
+        _ spendDelta: SpendDeltaEvent?,
+        _ queryGeneration: UInt64,
+        _ snapshotSeq: UInt64
+    ) -> Void)?
     private var providerFilter: ProviderFilter = .all
     private var rangeDays: Int = 30
+    private var queryGeneration: UInt64 = 0
+    private var snapshotSeq: UInt64 = 0
     private var lastStatus: IngestionStatus = .idle
 
     // Coalesced dirty paths from kernel FSEvents (eliminates storm scans without starving streaming writes)
@@ -21,31 +30,47 @@ public actor UsageEngine {
     private var pendingQuotaRefresh = false
     private var pendingProjectMapReload = false
     private var firstPendingTimestamp: CFAbsoluteTime?
-    private var debounceTask: Task<Void, Never>?
+    nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
     private var scanGeneration: UInt64 = 0
     private var isFullScanInProgress = false
 
+    deinit {
+        debounceTask?.cancel()
+    }
+
     public init() throws {
-        self.home = RealHomeResolver.homeDirectory
-        let dbURL = home
+        let resolvedHome = RealHomeResolver.homeDirectory
+        let dbURL = resolvedHome
             .appendingPathComponent("Library/Application Support/Milkit", isDirectory: true)
             .appendingPathComponent("usage_rollup.sqlite")
+        try self.init(home: resolvedHome, dbURL: dbURL)
+    }
+
+    internal init(home: URL, dbURL: URL) throws {
+        self.home = home
         self.store = try RollupStore(dbURL: dbURL)
     }
 
     public func start(
-        onSnapshot: @escaping @Sendable (_ dashboard: UsageSnapshot, _ widget: UsageSnapshot, _ spendDelta: SpendDeltaEvent?) -> Void
+        onSnapshot: @escaping @Sendable (
+            _ dashboard: UsageSnapshot,
+            _ widget: UsageSnapshot,
+            _ spendDelta: SpendDeltaEvent?,
+            _ queryGeneration: UInt64,
+            _ snapshotSeq: UInt64
+        ) -> Void
     ) async {
         self.onSnapshot = onSnapshot
 
         // 1. Immediately emit cached snapshots (< 1 ms) so UI paints instantaneously on launch
         emitCurrentSnapshots(spendDelta: nil)
 
-        // 2. Run initial incremental scan (no-op < 10 ms if already indexed; never emits live spend chimes)
-        await runFullIncrementalScan(fullProgressEmit: true)
-
-        // 3. Start targeted kernel FSEvents watcher ONLY on token/quota paths
+        // 2. Start targeted kernel watchers BEFORE full scan so live writes to already-scanned
+        //    files during cold backfill are never missed (chimes are suppressed while scanning)
         startWatcher()
+
+        // 3. Run initial incremental scan (no-op < 10 ms if already indexed; never emits live spend chimes)
+        await runFullIncrementalScan(fullProgressEmit: true)
     }
 
     private func emitCurrentSnapshots(spendDelta: SpendDeltaEvent? = nil) {
@@ -67,23 +92,34 @@ public actor UsageEngine {
                 ingestion: lastStatus
             )
         }
-        onSnapshot?(dash, widget, spendDelta)
+        snapshotSeq &+= 1
+        onSnapshot?(dash, widget, spendDelta, queryGeneration, snapshotSeq)
     }
 
-    public func updateQuery(provider: ProviderFilter, rangeDays: Int) -> UsageSnapshot {
+    public func updateQuery(
+        provider: ProviderFilter,
+        rangeDays: Int,
+        generation: UInt64
+    ) -> (snapshot: UsageSnapshot, sequence: UInt64)? {
+        guard !Task.isCancelled, generation >= queryGeneration else {
+            return nil
+        }
+        self.queryGeneration = generation
         self.providerFilter = provider
         self.rangeDays = rangeDays
         let quotas = QuotaReader.readAll(home: home)
-        return store.buildSnapshot(
+        let snap = store.buildSnapshot(
             providerFilter: providerFilter,
             rangeDays: rangeDays,
             quotas: quotas,
             ingestion: lastStatus
         )
+        snapshotSeq &+= 1
+        return (snap, snapshotSeq)
     }
 
-    public func dayBreakdown(for day: DayActivity) -> DayDetailBreakdown {
-        store.dayBreakdown(for: day, providerFilter: providerFilter)
+    public func dayBreakdown(for day: DayActivity, provider: ProviderFilter? = nil) -> DayDetailBreakdown {
+        store.dayBreakdown(for: day, providerFilter: provider ?? providerFilter)
     }
 
     public func fetchProjectDetail(
@@ -114,16 +150,19 @@ public actor UsageEngine {
             try store.resetAll()
             await runFullIncrementalScan(fullProgressEmit: true)
         } catch {
-            logger.error("Failed to reset rollup index: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to reset rollup index: \(error.localizedDescription)")
         }
     }
 
     // MARK: - Project Map & Live Re-Attribution
 
     @discardableResult
-    private func reloadProjectMapAndReattributeIfNeeded(force: Bool) -> Bool {
+    private func reloadProjectMapAndReattributeIfNeeded(
+        forceReload: Bool,
+        forceReattribute: Bool
+    ) -> Bool {
         let fp = Self.computeSummaryFingerprint(home: home)
-        guard force || projectMap.isEmpty || fp != lastSummaryFingerprint else {
+        guard forceReload || projectMap.isEmpty || fp != lastSummaryFingerprint else {
             return false
         }
         let newMap = AntigravityProjectMapLoader.loadMap(home: home)
@@ -131,12 +170,12 @@ public actor UsageEngine {
         projectMap = newMap
         lastSummaryFingerprint = fp
 
-        guard mapChanged || force else { return false }
+        guard mapChanged || forceReattribute else { return false }
         do {
             let reattributed = try store.reattributeGeneralSessions(newMap)
             return reattributed > 0
         } catch {
-            logger.error("Failed re-attributing general sessions: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed re-attributing general sessions: \(error.localizedDescription)")
             return false
         }
     }
@@ -144,16 +183,31 @@ public actor UsageEngine {
     // MARK: - Targeted FSEvents Watcher
 
     private func startWatcher() {
-        let watchPaths = Self.discoverWatchPaths(home: home)
-        guard !watchPaths.isEmpty else { return }
+        watcher?.stop()
+        watcher = nil
+        claudeQuotaWatcher?.stop()
+        claudeQuotaWatcher = nil
 
-        watcher = FSEventsWatcher(paths: watchPaths, latency: 0.55) { [weak self] changedPaths in
-            guard let self else { return }
-            let relevant = changedPaths.filter { Self.isRelevantEventPath($0) }
-            guard !relevant.isEmpty else { return }
-            Task { await self.enqueueChangedPaths(relevant) }
+        let watchPaths = Self.discoverWatchPaths(home: home)
+        if !watchPaths.isEmpty {
+            let fsWatcher = FSEventsWatcher(paths: watchPaths, latency: 0.55) { [weak self] changedPaths in
+                guard let self else { return }
+                let relevant = changedPaths.filter { Self.isRelevantEventPath($0) }
+                guard !relevant.isEmpty else { return }
+                Task { await self.enqueueChangedPaths(relevant) }
+            }
+            fsWatcher.start()
+            watcher = fsWatcher
         }
-        watcher?.start()
+
+        // Watch ~/.claude.json via rename-aware DispatchSource (never watch ~ via FSEvents)
+        let claudeJsonPath = home.appendingPathComponent(".claude.json").standardizedFileURL.path
+        let quotaWatcher = SingleFileRenameWatcher(path: claudeJsonPath) { [weak self] changedPath in
+            guard let self else { return }
+            Task { await self.enqueueChangedPaths([changedPath]) }
+        }
+        quotaWatcher.start()
+        claudeQuotaWatcher = quotaWatcher
     }
 
     private func enqueueChangedPaths(_ paths: [String]) {
@@ -213,20 +267,21 @@ public actor UsageEngine {
 
         var anyChanged = false
         var mergedDelta = BatchSpendDelta()
+        var sawClaudeDelta = false
 
-        let hasUnknownAgyConv = paths.contains { rawPath in
-            guard rawPath.hasSuffix(".db"), rawPath.contains("/conversations/") else { return false }
-            let convId = URL(fileURLWithPath: rawPath).deletingPathExtension().lastPathComponent
-            return projectMap[convId] == nil
-        }
-
-        if reloadProjectMapAndReattributeIfNeeded(force: reloadMap || hasUnknownAgyConv) {
+        if reloadProjectMapAndReattributeIfNeeded(forceReload: reloadMap, forceReattribute: false) {
             anyChanged = true
         }
 
+        let claudeRawRoot = RealHomeResolver.claudeConfigDirectory
+            .appendingPathComponent("projects")
+            .standardizedFileURL.path
         let claudeRoot = RealHomeResolver.claudeConfigDirectory
             .appendingPathComponent("projects")
             .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let codexRawRoot = RealHomeResolver.codexHomeDirectory
+            .appendingPathComponent("sessions")
             .standardizedFileURL.path
         let codexRoot = RealHomeResolver.codexHomeDirectory
             .appendingPathComponent("sessions")
@@ -235,10 +290,24 @@ public actor UsageEngine {
 
         for rawPath in paths {
             autoreleasepool {
+                let rawStdPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
                 let url = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
                 let path = url.path
 
-                if path.hasSuffix(".jsonl") && (path.hasPrefix(claudeRoot + "/") || path == claudeRoot) {
+                let isClaude = rawStdPath.hasSuffix(".jsonl") && (
+                    path.hasPrefix(claudeRoot + "/") || path == claudeRoot ||
+                    rawStdPath.hasPrefix(claudeRoot + "/") || rawStdPath.hasPrefix(claudeRawRoot + "/")
+                )
+                let isCodex = !isClaude && rawStdPath.hasSuffix(".jsonl") && (
+                    path.hasPrefix(codexRoot + "/") || path == codexRoot ||
+                    rawStdPath.hasPrefix(codexRoot + "/") || rawStdPath.hasPrefix(codexRawRoot + "/")
+                )
+                let isAgy = rawStdPath.hasSuffix(".db") && (
+                    path.contains("/conversations/") || rawStdPath.contains("/conversations/")
+                )
+
+                if isClaude {
+                    sawClaudeDelta = true
                     let existing = store.cursor(for: path)
                     if let res = ClaudeJSONLParser.parseIncremental(fileURL: url, existingCursor: existing) {
                         do {
@@ -247,10 +316,10 @@ public actor UsageEngine {
                             if !delta.isEmpty || !res.records.isEmpty { anyChanged = true }
                         } catch {
                             let fileName = url.lastPathComponent
-                            logger.error("Failed saving Claude delta for \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Claude delta for \(fileName): \(error.localizedDescription)")
                         }
                     }
-                } else if path.hasSuffix(".jsonl") && (path.hasPrefix(codexRoot + "/") || path == codexRoot) {
+                } else if isCodex {
                     let existing = store.cursor(for: path)
                     if let res = CodexJSONLParser.parseIncremental(fileURL: url, existingCursor: existing) {
                         do {
@@ -259,11 +328,12 @@ public actor UsageEngine {
                             if !delta.isEmpty || !res.records.isEmpty { anyChanged = true }
                         } catch {
                             let fileName = url.lastPathComponent
-                            logger.error("Failed saving Codex delta for \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Codex delta for \(fileName): \(error.localizedDescription)")
                         }
                     }
-                } else if path.hasSuffix(".db") && path.contains("/conversations/") {
-                    let source = Self.sourceName(forAntigravityPath: path)
+                } else if isAgy {
+                    let sourceHint = rawStdPath.contains("/AntigravityProfiles/") ? rawStdPath : path
+                    let source = Self.sourceName(forAntigravityPath: sourceHint)
                     let existing = store.cursor(for: path)
                     if let res = AntigravityDBParser.parseIncremental(
                         dbURL: url,
@@ -277,11 +347,15 @@ public actor UsageEngine {
                             if !delta.isEmpty || !res.records.isEmpty { anyChanged = true }
                         } catch {
                             let fileName = url.lastPathComponent
-                            logger.error("Failed saving Antigravity delta for \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Antigravity delta for \(fileName): \(error.localizedDescription)")
                         }
                     }
                 }
             }
+        }
+
+        if sawClaudeDelta {
+            claudeQuotaWatcher?.rearmIfIdle()
         }
 
         guard anyChanged || refreshQuotas else { return }
@@ -296,7 +370,8 @@ public actor UsageEngine {
             lastDeltaMs: elapsedMs,
             lastUpdated: Date()
         )
-        let spendEvent = mergedDelta.toSpendDeltaEvent()
+        // Suppress live spend bursts/chimes while a full scan or rebuildIndex() is in progress
+        let spendEvent = isFullScanInProgress ? nil : mergedDelta.toSpendDeltaEvent()
         emitCurrentSnapshots(spendDelta: spendEvent)
     }
 
@@ -313,7 +388,7 @@ public actor UsageEngine {
         }
         let t0 = CFAbsoluteTimeGetCurrent()
 
-        var anyChanged = reloadProjectMapAndReattributeIfNeeded(force: true)
+        var anyChanged = reloadProjectMapAndReattributeIfNeeded(forceReload: true, forceReattribute: true)
 
         let (merged, claudeCount, codexCount, agyCount) = Self.discoverSourcesSorted(home: home)
         let totalCount = merged.count
@@ -347,7 +422,7 @@ public actor UsageEngine {
                             try store.saveBatch(records: result.records, cursor: result.cursor)
                             if !result.records.isEmpty { anyChanged = true }
                         } catch {
-                            logger.error("Failed saving Claude batch: \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Claude batch: \(error.localizedDescription)")
                         }
                     }
                 case .codex(let url, _):
@@ -357,7 +432,7 @@ public actor UsageEngine {
                             try store.saveBatch(records: result.records, cursor: result.cursor)
                             if !result.records.isEmpty { anyChanged = true }
                         } catch {
-                            logger.error("Failed saving Codex batch: \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Codex batch: \(error.localizedDescription)")
                         }
                     }
                 case .agy(let url, let source, _):
@@ -372,7 +447,7 @@ public actor UsageEngine {
                             try store.saveBatch(records: result.records, cursor: result.cursor)
                             if !result.records.isEmpty { anyChanged = true }
                         } catch {
-                            logger.error("Failed saving Antigravity batch: \(error.localizedDescription, privacy: .public)")
+                            logger.error("Failed saving Antigravity batch: \(error.localizedDescription)")
                         }
                     }
                 }
@@ -424,7 +499,7 @@ public actor UsageEngine {
         ) {
             while let obj = enumerator.nextObject() {
                 if let rawURL = obj as? URL, rawURL.pathExtension == "jsonl" {
-                    let url = rawURL.standardizedFileURL
+                    let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
                     items.append(.claude(url: url, mtimeSec: fastMtimeSec(url.path)))
                     claudeCount += 1
                 }
@@ -442,7 +517,7 @@ public actor UsageEngine {
         ) {
             while let obj = enumerator.nextObject() {
                 if let rawURL = obj as? URL, rawURL.pathExtension == "jsonl" {
-                    let url = rawURL.standardizedFileURL
+                    let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
                     items.append(.codex(url: url, mtimeSec: fastMtimeSec(url.path)))
                     codexCount += 1
                 }
@@ -464,7 +539,7 @@ public actor UsageEngine {
                         .standardizedFileURL
                     if let dbs = try? fm.contentsOfDirectory(at: convDir, includingPropertiesForKeys: nil) {
                         for rawDB in dbs where rawDB.pathExtension == "db" {
-                            let db = rawDB.standardizedFileURL
+                            let db = rawDB.resolvingSymlinksInPath().standardizedFileURL
                             items.append(.agy(url: db, source: "agy-\(pname)", mtimeSec: fastDBMtimeSec(db.path)))
                             agyCount += 1
                         }
@@ -480,7 +555,7 @@ public actor UsageEngine {
                 .standardizedFileURL
             if let dbs = try? fm.contentsOfDirectory(at: convDir, includingPropertiesForKeys: nil) {
                 for rawDB in dbs where rawDB.pathExtension == "db" {
-                    let db = rawDB.standardizedFileURL
+                    let db = rawDB.resolvingSymlinksInPath().standardizedFileURL
                     items.append(.agy(url: db, source: "agy-default", mtimeSec: fastDBMtimeSec(db.path)))
                     agyCount += 1
                 }
@@ -512,39 +587,27 @@ public actor UsageEngine {
         let canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL.path
         let claudeConfigDir = RealHomeResolver.claudeConfigDirectory.resolvingSymlinksInPath().standardizedFileURL
 
-        // Watch CLAUDE_CONFIG_DIR itself (when distinct from ~) so atomic renames of .claude.json trigger events
+        // Watch CLAUDE_CONFIG_DIR itself (when distinct from ~) so atomic renames of .claude.json trigger events.
+        // Never watch ~ directly via FSEvents; ~/.claude.json is monitored by SingleFileRenameWatcher instead.
         if claudeConfigDir.path != canonicalHome {
             addWatchPath(claudeConfigDir.path)
         }
         addWatchPath(claudeConfigDir.appendingPathComponent("projects").path)
-        addWatchPath(claudeConfigDir.appendingPathComponent(".claude.json").path)
-        addWatchPath(home.appendingPathComponent(".claude.json").path)
 
         let codexSessions = RealHomeResolver.codexHomeDirectory.appendingPathComponent("sessions").path
         addWatchPath(codexSessions)
 
+        // Watch ~/AntigravityProfiles as a directory so atomic renames/creations of .quota_cache*.json
+        // and all Profile*/home/.gemini/antigravity* subdirectories are reliably caught.
         let profilesRoot = home.appendingPathComponent("AntigravityProfiles")
+        addWatchPath(profilesRoot.path)
         if let entries = try? fm.contentsOfDirectory(at: profilesRoot, includingPropertiesForKeys: nil) {
-            for entry in entries {
-                let name = entry.lastPathComponent
-                if name.hasPrefix(".quota_cache") && name.hasSuffix(".json") {
-                    addWatchPath(entry.path)
-                } else if name.hasPrefix("Profile") {
-                    if let profEntries = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil) {
-                        for pe in profEntries {
-                            let peName = pe.lastPathComponent
-                            if peName.hasPrefix(".quota_cache") && peName.hasSuffix(".json") {
-                                addWatchPath(pe.path)
-                            }
-                        }
-                    }
-                    for sub in ["home/.gemini/antigravity", "home/.gemini/antigravity-ide", "home/.gemini/antigravity-cli"] {
-                        let base = entry.appendingPathComponent(sub)
-                        // Watch parent dir so conversation_summaries.db-wal, conversations/, and .quota_cache* are always caught
-                        addWatchPath(base.path)
-                        addWatchPath(base.appendingPathComponent("conversations").path)
-                        addWatchPath(base.appendingPathComponent("conversation_summaries.db").path)
-                    }
+            for entry in entries where entry.lastPathComponent.hasPrefix("Profile") {
+                for sub in ["home/.gemini/antigravity", "home/.gemini/antigravity-ide", "home/.gemini/antigravity-cli"] {
+                    let base = entry.appendingPathComponent(sub)
+                    // Deduped automatically unless symlinked outside ~/AntigravityProfiles
+                    addWatchPath(base.path)
+                    addWatchPath(base.appendingPathComponent("conversations").path)
                 }
             }
         }
@@ -552,7 +615,6 @@ public actor UsageEngine {
             let base = home.appendingPathComponent(sub)
             addWatchPath(base.path)
             addWatchPath(base.appendingPathComponent("conversations").path)
-            addWatchPath(base.appendingPathComponent("conversation_summaries.db").path)
         }
         return paths
     }
@@ -615,25 +677,44 @@ public actor UsageEngine {
 }
 
 /// Thin Sendable wrapper around CoreServices FSEvents stream (kernel-level, 0.0% idle CPU).
-private final class FSEventsWatcher: @unchecked Sendable {
+internal final class FSEventsWatcher: @unchecked Sendable {
+    private final class CallbackBox: Sendable {
+        let callback: @Sendable ([String]) -> Void
+        init(_ callback: @escaping @Sendable ([String]) -> Void) {
+            self.callback = callback
+        }
+    }
+
     private let paths: [String]
     private let latency: CFTimeInterval
-    private let callback: @Sendable ([String]) -> Void
+    private let callbackBox: CallbackBox
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "io.github.stankela16.milkit.fsevents", qos: .utility)
+    private let queueKey = DispatchSpecificKey<UInt8>()
 
     init(paths: [String], latency: CFTimeInterval, callback: @escaping @Sendable ([String]) -> Void) {
         self.paths = paths
         self.latency = latency
-        self.callback = callback
+        self.callbackBox = CallbackBox(callback)
+        self.queue.setSpecific(key: queueKey, value: 1)
     }
 
     func start() {
+        stop()
+        guard !paths.isEmpty else { return }
+
         var ctx = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passUnretained(callbackBox).toOpaque(),
+            retain: { info in
+                guard let info else { return nil }
+                let retained = Unmanaged<CallbackBox>.fromOpaque(info).retain()
+                return UnsafeRawPointer(retained.toOpaque())
+            },
+            release: { info in
+                guard let info else { return }
+                Unmanaged<CallbackBox>.fromOpaque(info).release()
+            },
             copyDescription: nil
         )
         let flags = FSEventStreamCreateFlags(
@@ -642,10 +723,10 @@ private final class FSEventsWatcher: @unchecked Sendable {
         )
         let cb: FSEventStreamCallback = { _, info, _, eventPaths, _, _ in
             guard let info else { return }
-            let watcher = Unmanaged<FSEventsWatcher>.fromOpaque(info).takeUnretainedValue()
+            let box = Unmanaged<CallbackBox>.fromOpaque(info).takeUnretainedValue()
             let cfPaths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
             guard let changed = cfPaths as? [String], !changed.isEmpty else { return }
-            watcher.callback(changed)
+            box.callback(changed)
         }
         guard let ref = FSEventStreamCreate(
             nil,
@@ -662,11 +743,118 @@ private final class FSEventsWatcher: @unchecked Sendable {
         FSEventStreamStart(ref)
     }
 
-    deinit {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        if DispatchQueue.getSpecific(key: queueKey) == nil {
+            queue.sync {}
         }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+/// Kernel `DispatchSource` watcher for a single file (such as `~/.claude.json`) that survives
+/// atomic temp-file renames without watching the entire home directory via FSEvents.
+private final class SingleFileRenameWatcher: @unchecked Sendable {
+    private let path: String
+    private let callback: @Sendable (String) -> Void
+    private let queue = DispatchQueue(label: "io.github.stankela16.milkit.filewatch", qos: .utility)
+    private var source: DispatchSourceFileSystemObject?
+    private var rearmWorkItem: DispatchWorkItem?
+    private var isStopped = false
+
+    init(path: String, callback: @escaping @Sendable (String) -> Void) {
+        self.path = path
+        self.callback = callback
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.attachLocked(notifyOnAttach: false)
+        }
+    }
+
+    func rearmIfIdle() {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped, self.source == nil, self.rearmWorkItem == nil else { return }
+            self.attachLocked(notifyOnAttach: true)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isStopped = true
+            self.rearmWorkItem?.cancel()
+            self.rearmWorkItem = nil
+            self.source?.cancel()
+            self.source = nil
+        }
+    }
+
+    private func attachLocked(notifyOnAttach: Bool) {
+        guard !isStopped else { return }
+        source?.cancel()
+        source = nil
+
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .attrib, .extend, .revoke],
+            queue: queue
+        )
+        src.setCancelHandler {
+            close(fd)
+        }
+        src.setEventHandler { [weak self] in
+            guard let self, !self.isStopped else { return }
+            let flags = self.source?.data ?? []
+            if flags.contains(.rename) || flags.contains(.delete) || flags.contains(.revoke) {
+                self.source?.cancel()
+                self.source = nil
+                self.scheduleRearmLocked(attempt: 0)
+            } else {
+                self.callback(self.path)
+            }
+        }
+        self.source = src
+        src.resume()
+        if notifyOnAttach {
+            callback(path)
+        }
+    }
+
+    private func scheduleRearmLocked(attempt: Int) {
+        rearmWorkItem?.cancel()
+        rearmWorkItem = nil
+        guard !isStopped, attempt < 6 else { return }
+        let delay: TimeInterval = attempt < 2 ? 0.25 : 0.6
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.rearmWorkItem = nil
+            self.attachLocked(notifyOnAttach: true)
+            if self.source == nil {
+                self.scheduleRearmLocked(attempt: attempt + 1)
+            }
+        }
+        rearmWorkItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    deinit {
+        isStopped = true
+        rearmWorkItem?.cancel()
+        rearmWorkItem = nil
+        source?.cancel()
+        source = nil
     }
 }

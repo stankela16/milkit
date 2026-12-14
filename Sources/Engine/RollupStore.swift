@@ -129,23 +129,32 @@ public final class RollupStore: @unchecked Sendable {
         self.dbURL = dbURL
         try FileManager.default.createDirectory(
             at: dbURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
         try openAndMigrate()
     }
 
     deinit {
-        if let db { sqlite3_close(db) }
+        if let db { sqlite3_close_v2(db) }
     }
 
-    private func readUserVersion() -> Int32 {
-        guard let db else { return 0 }
+    private func readUserVersion() throws -> Int32 {
+        guard let db else {
+            throw NSError(domain: "RollupStore", code: Int(SQLITE_MISUSE), userInfo: [NSLocalizedDescriptionKey: "Database handle is nil"])
+        }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK, let s = stmt else {
-            return 0
+        let prepRC = sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let s = stmt else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(prepRC), userInfo: [NSLocalizedDescriptionKey: "PRAGMA user_version prepare failed: \(msg)"])
         }
         defer { sqlite3_finalize(s) }
-        guard sqlite3_step(s) == SQLITE_ROW else { return 0 }
+        let stepRC = sqlite3_step(s)
+        guard stepRC == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(stepRC), userInfo: [NSLocalizedDescriptionKey: "PRAGMA user_version step failed: \(msg)"])
+        }
         return sqlite3_column_int(s, 0)
     }
 
@@ -158,7 +167,7 @@ public final class RollupStore: @unchecked Sendable {
             nil
         )
         guard rc == SQLITE_OK, let handle else {
-            if let handle { sqlite3_close(handle) }
+            if let handle { sqlite3_close_v2(handle) }
             throw NSError(domain: "RollupStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "Failed to open rollup SQLite"])
         }
         self.db = handle
@@ -169,19 +178,6 @@ public final class RollupStore: @unchecked Sendable {
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
         """)
-
-        let existingVersion = readUserVersion()
-        if existingVersion < Self.currentSchemaVersion {
-            // One-time clean rebuild when migrating from v0/v1 so stale attributions/models re-index cleanly.
-            try exec("""
-            BEGIN IMMEDIATE;
-            DROP TABLE IF EXISTS file_cursors;
-            DROP TABLE IF EXISTS dedupe_state;
-            DROP TABLE IF EXISTS hourly_cube;
-            DROP TABLE IF EXISTS day_sessions;
-            COMMIT;
-            """)
-        }
 
         let ddl = """
         CREATE TABLE IF NOT EXISTS file_cursors (
@@ -244,22 +240,47 @@ public final class RollupStore: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS idx_sessions_project_day ON day_sessions(project, day);
         CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON day_sessions(session_id);
         """
-        try exec(ddl)
 
-        if existingVersion < Self.currentSchemaVersion {
-            try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let existingVersion = try readUserVersion()
+            if existingVersion < Self.currentSchemaVersion {
+                // One-time clean rebuild when migrating from v0/v1 so stale attributions/models re-index cleanly.
+                try exec("""
+                DROP TABLE IF EXISTS file_cursors;
+                DROP TABLE IF EXISTS dedupe_state;
+                DROP TABLE IF EXISTS hourly_cube;
+                DROP TABLE IF EXISTS day_sessions;
+                """)
+            }
+
+            try exec(ddl)
+
+            if existingVersion < Self.currentSchemaVersion {
+                try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
+            }
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
         }
     }
 
     public func resetAll() throws {
-        try exec("""
-        BEGIN IMMEDIATE;
-        DELETE FROM file_cursors;
-        DELETE FROM dedupe_state;
-        DELETE FROM hourly_cube;
-        DELETE FROM day_sessions;
-        COMMIT;
-        """)
+        guard db != nil else { return }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            try exec("""
+            DELETE FROM file_cursors;
+            DELETE FROM dedupe_state;
+            DELETE FROM hourly_cube;
+            DELETE FROM day_sessions;
+            """)
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
     }
 
     public func cursor(for path: String) -> FileCursor? {
@@ -422,7 +443,8 @@ public final class RollupStore: @unchecked Sendable {
 
                 sqlite3_reset(selStmt)
                 sqlite3_bind_text(selStmt, 1, r.dedupeKey, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-                if sqlite3_step(selStmt) == SQLITE_ROW {
+                let selRC = sqlite3_step(selStmt)
+                if selRC == SQLITE_ROW {
                     existed = true
                     oldIn = sqlite3_column_int64(selStmt, 0)
                     oldOut = sqlite3_column_int64(selStmt, 1)
@@ -456,7 +478,11 @@ public final class RollupStore: @unchecked Sendable {
                         let s = String(cString: c)
                         if !s.isEmpty { oldSessionId = s }
                     }
+                } else if selRC != SQLITE_DONE {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    throw NSError(domain: "RollupStore", code: Int(selRC), userInfo: [NSLocalizedDescriptionKey: "select dedupe failed: \(msg)"])
                 }
+                sqlite3_reset(selStmt)
 
                 // 2. Mathematically exact monotonic delta: max(old, new) - old
                 let newIn = max(oldIn, r.inputTokens)
@@ -624,19 +650,32 @@ public final class RollupStore: @unchecked Sendable {
         guard !cleanMap.isEmpty else { return 0 }
 
         var generalSessionIDs: [String] = []
-        var findStmt: OpaquePointer?
-        let findSQL = """
-        SELECT DISTINCT session_id FROM day_sessions WHERE project = 'general'
-        UNION
-        SELECT DISTINCT session_id FROM dedupe_state WHERE project = 'general' AND session_id != ''
-        """
-        if sqlite3_prepare_v2(db, findSQL, -1, &findStmt, nil) == SQLITE_OK, let s = findStmt {
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let c = sqlite3_column_text(s, 0) {
-                    generalSessionIDs.append(String(cString: c))
+        do {
+            var findStmt: OpaquePointer?
+            let findSQL = """
+            SELECT DISTINCT session_id FROM day_sessions WHERE project = 'general'
+            UNION
+            SELECT DISTINCT session_id FROM dedupe_state WHERE project = 'general' AND session_id != ''
+            """
+            let prepRC = sqlite3_prepare_v2(db, findSQL, -1, &findStmt, nil)
+            guard prepRC == SQLITE_OK, let s = findStmt else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "RollupStore", code: Int(prepRC), userInfo: [NSLocalizedDescriptionKey: "prepare find general sessions failed: \(msg)"])
+            }
+            defer { sqlite3_finalize(s) }
+            while true {
+                let stepRC = sqlite3_step(s)
+                if stepRC == SQLITE_ROW {
+                    if let c = sqlite3_column_text(s, 0) {
+                        generalSessionIDs.append(String(cString: c))
+                    }
+                } else if stepRC == SQLITE_DONE {
+                    break
+                } else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    throw NSError(domain: "RollupStore", code: Int(stepRC), userInfo: [NSLocalizedDescriptionKey: "find general sessions failed: \(msg)"])
                 }
             }
-            sqlite3_finalize(s)
         }
         guard !generalSessionIDs.isEmpty else { return 0 }
 
@@ -756,28 +795,36 @@ public final class RollupStore: @unchecked Sendable {
                 var moves: [BucketMove] = []
                 sqlite3_reset(selBucketStmt)
                 sqlite3_bind_text(selBucketStmt, 1, match.sessionId, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-                while sqlite3_step(selBucketStmt) == SQLITE_ROW {
-                    guard let cDay = sqlite3_column_text(selBucketStmt, 0),
-                          let cProv = sqlite3_column_text(selBucketStmt, 2),
-                          let cSrc = sqlite3_column_text(selBucketStmt, 3),
-                          let cMod = sqlite3_column_text(selBucketStmt, 4) else { continue }
-                    let dayStr = String(cString: cDay)
-                    guard !dayStr.isEmpty else { continue }
-                    moves.append(BucketMove(
-                        day: dayStr,
-                        hour: sqlite3_column_int(selBucketStmt, 1),
-                        provider: String(cString: cProv),
-                        source: String(cString: cSrc),
-                        model: String(cString: cMod),
-                        inTok: sqlite3_column_int64(selBucketStmt, 5),
-                        outTok: sqlite3_column_int64(selBucketStmt, 6),
-                        crTok: sqlite3_column_int64(selBucketStmt, 7),
-                        ccTok: sqlite3_column_int64(selBucketStmt, 8),
-                        costUSD: sqlite3_column_double(selBucketStmt, 9),
-                        savedUSD: sqlite3_column_double(selBucketStmt, 10),
-                        isEstimated: sqlite3_column_int(selBucketStmt, 11),
-                        turns: sqlite3_column_int64(selBucketStmt, 12)
-                    ))
+                while true {
+                    let stepRC = sqlite3_step(selBucketStmt)
+                    if stepRC == SQLITE_ROW {
+                        guard let cDay = sqlite3_column_text(selBucketStmt, 0),
+                              let cProv = sqlite3_column_text(selBucketStmt, 2),
+                              let cSrc = sqlite3_column_text(selBucketStmt, 3),
+                              let cMod = sqlite3_column_text(selBucketStmt, 4) else { continue }
+                        let dayStr = String(cString: cDay)
+                        guard !dayStr.isEmpty else { continue }
+                        moves.append(BucketMove(
+                            day: dayStr,
+                            hour: sqlite3_column_int(selBucketStmt, 1),
+                            provider: String(cString: cProv),
+                            source: String(cString: cSrc),
+                            model: String(cString: cMod),
+                            inTok: sqlite3_column_int64(selBucketStmt, 5),
+                            outTok: sqlite3_column_int64(selBucketStmt, 6),
+                            crTok: sqlite3_column_int64(selBucketStmt, 7),
+                            ccTok: sqlite3_column_int64(selBucketStmt, 8),
+                            costUSD: sqlite3_column_double(selBucketStmt, 9),
+                            savedUSD: sqlite3_column_double(selBucketStmt, 10),
+                            isEstimated: sqlite3_column_int(selBucketStmt, 11),
+                            turns: sqlite3_column_int64(selBucketStmt, 12)
+                        ))
+                    } else if stepRC == SQLITE_DONE {
+                        break
+                    } else {
+                        let msg = String(cString: sqlite3_errmsg(db))
+                        throw NSError(domain: "RollupStore", code: Int(stepRC), userInfo: [NSLocalizedDescriptionKey: "select dedupe buckets failed: \(msg)"])
+                    }
                 }
                 sqlite3_reset(selBucketStmt)
 
@@ -845,314 +892,320 @@ public final class RollupStore: @unchecked Sendable {
         providerFilter: ProviderFilter = .all,
         rangeDays: Int = 365,
         quotas: [QuotaItem],
-        ingestion: IngestionStatus
+        ingestion: IngestionStatus,
+        now: Date = Date()
     ) -> UsageSnapshot {
         guard let db else { return .empty }
 
-        let now = Date()
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: now)
-        let fmt = DateFormatter()
-        fmt.calendar = cal
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
+        return withReadTransaction {
+            let cal = Self.localGregorianCalendar()
+            let todayStart = cal.startOfDay(for: now)
 
-        let effectiveRangeDays = max(1, rangeDays)
-        // Always build full 365-day daily series for heatmap + streaks
-        let start365 = cal.date(byAdding: .day, value: -364, to: todayStart) ?? todayStart
-        let start365Str = fmt.string(from: start365)
-        let rangeStart = cal.date(byAdding: .day, value: -(effectiveRangeDays - 1), to: todayStart) ?? todayStart
-        let rangeStartStr = fmt.string(from: rangeStart)
-        let todayStr = fmt.string(from: todayStart)
+            let effectiveRangeDays = max(1, rangeDays)
+            // Always build full 365-day daily series for heatmap + streaks
+            let start365 = cal.date(byAdding: .day, value: -364, to: todayStart) ?? todayStart
+            let start365Str = Self.formatDayKey(start365, calendar: cal)
+            let rangeStart = cal.date(byAdding: .day, value: -(effectiveRangeDays - 1), to: todayStart) ?? todayStart
+            let rangeStartStr = Self.formatDayKey(rangeStart, calendar: cal)
+            let todayStr = Self.formatDayKey(todayStart, calendar: cal)
 
-        let prevEnd = cal.date(byAdding: .day, value: -1, to: rangeStart) ?? rangeStart
-        let prevStart = cal.date(byAdding: .day, value: -effectiveRangeDays, to: rangeStart) ?? rangeStart
-        let prevStartStr = fmt.string(from: prevStart)
-        let prevEndStr = fmt.string(from: prevEnd)
+            let prevEnd = cal.date(byAdding: .day, value: -1, to: rangeStart) ?? rangeStart
+            let prevStart = cal.date(byAdding: .day, value: -effectiveRangeDays, to: rangeStart) ?? rangeStart
+            let prevStartStr = Self.formatDayKey(prevStart, calendar: cal)
+            let prevEndStr = Self.formatDayKey(prevEnd, calendar: cal)
 
-        let sparkStart = cal.date(byAdding: .day, value: -13, to: todayStart) ?? todayStart
-        let sparkStartStr = fmt.string(from: sparkStart)
+            let sparkStart = cal.date(byAdding: .day, value: -13, to: todayStart) ?? todayStart
+            let sparkStartStr = Self.formatDayKey(sparkStart, calendar: cal)
 
-        let provClause = providerFilter.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
+            let provClause = providerFilter.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
 
-        // 1. Session counts per day (365d)
-        var sessionsByDay: [String: Int] = [:]
-        var stmt: OpaquePointer?
-        let sesSQL = "SELECT day, COUNT(*) FROM day_sessions WHERE day >= ?\(provClause) GROUP BY day"
-        if sqlite3_prepare_v2(db, sesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let cDay = sqlite3_column_text(s, 0) {
-                    sessionsByDay[String(cString: cDay)] = Int(sqlite3_column_int(s, 1))
+            // 1. Session counts per day (365d)
+            var sessionsByDay: [String: Int] = [:]
+            var stmt: OpaquePointer?
+            let sesSQL = "SELECT day, COUNT(*) FROM day_sessions WHERE day >= ? AND day <= ?\(provClause) GROUP BY day"
+            if sqlite3_prepare_v2(db, sesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    if let cDay = sqlite3_column_text(s, 0) {
+                        sessionsByDay[String(cString: cDay)] = Int(sqlite3_column_int(s, 1))
+                    }
                 }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        // 2. Top project per day (365d)
-        var topProjectByDay: [String: (project: String, cost: Double)] = [:]
-        let topProjSQL = "SELECT day, project, SUM(cost_usd) as c FROM hourly_cube WHERE day >= ?\(provClause) GROUP BY day, project"
-        if sqlite3_prepare_v2(db, topProjSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cDay = sqlite3_column_text(s, 0), let cProj = sqlite3_column_text(s, 1) else { continue }
-                let d = String(cString: cDay)
-                let p = String(cString: cProj)
-                let cost = sqlite3_column_double(s, 2)
-                if let cur = topProjectByDay[d] {
-                    if cost > cur.cost { topProjectByDay[d] = (p, cost) }
+            // 2. Top project per day (365d)
+            var topProjectByDay: [String: (project: String, cost: Double)] = [:]
+            let topProjSQL = "SELECT day, project, SUM(cost_usd) as c FROM hourly_cube WHERE day >= ? AND day <= ?\(provClause) GROUP BY day, +project"
+            if sqlite3_prepare_v2(db, topProjSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cDay = sqlite3_column_text(s, 0), let cProj = sqlite3_column_text(s, 1) else { continue }
+                    let d = String(cString: cDay)
+                    let p = String(cString: cProj)
+                    let cost = sqlite3_column_double(s, 2)
+                    if let cur = topProjectByDay[d] {
+                        if cost > cur.cost { topProjectByDay[d] = (p, cost) }
+                    } else {
+                        topProjectByDay[d] = (p, cost)
+                    }
+                }
+                sqlite3_finalize(s)
+            }
+
+            // 3. Daily totals for last 365 days
+            struct DayAgg {
+                var inTok: Int64 = 0, outTok: Int64 = 0, crTok: Int64 = 0, ccTok: Int64 = 0
+                var cost = 0.0, saved = 0.0, claudeCost = 0.0, codexCost = 0.0, agyCost = 0.0
+                var est = false
+            }
+            var dayMap: [String: DayAgg] = [:]
+            let dailySQL = """
+            SELECT day,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), SUM(cache_saved),
+                   SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
+                   MAX(is_estimated)
+            FROM hourly_cube
+            WHERE day >= ? AND day <= ?\(provClause)
+            GROUP BY day
+            """
+            if sqlite3_prepare_v2(db, dailySQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cDay = sqlite3_column_text(s, 0) else { continue }
+                    let d = String(cString: cDay)
+                    dayMap[d] = DayAgg(
+                        inTok: sqlite3_column_int64(s, 1),
+                        outTok: sqlite3_column_int64(s, 2),
+                        crTok: sqlite3_column_int64(s, 3),
+                        ccTok: sqlite3_column_int64(s, 4),
+                        cost: sqlite3_column_double(s, 5),
+                        saved: sqlite3_column_double(s, 6),
+                        claudeCost: sqlite3_column_double(s, 7),
+                        codexCost: sqlite3_column_double(s, 8),
+                        agyCost: sqlite3_column_double(s, 9),
+                        est: sqlite3_column_int(s, 10) != 0
+                    )
+                }
+                sqlite3_finalize(s)
+            }
+
+            var series: [DayActivity] = []
+            series.reserveCapacity(365)
+            var weekdayCache: [String: Int] = [:]
+            weekdayCache.reserveCapacity(365)
+            for offset in 0..<365 {
+                guard let date = cal.date(byAdding: .day, value: offset, to: start365) else { continue }
+                let dStr = Self.formatDayKey(date, calendar: cal)
+                weekdayCache[dStr] = (cal.component(.weekday, from: date) + 5) % 7 // Mon=0...Sun=6
+                if let agg = dayMap[dStr] {
+                    series.append(DayActivity(
+                        day: dStr,
+                        date: date,
+                        inputTokens: agg.inTok,
+                        outputTokens: agg.outTok,
+                        cacheReadTokens: agg.crTok,
+                        cacheCreateTokens: agg.ccTok,
+                        costUSD: agg.cost,
+                        cacheSavedUSD: agg.saved,
+                        claudeCostUSD: agg.claudeCost,
+                        codexCostUSD: agg.codexCost,
+                        agyCostUSD: agg.agyCost,
+                        sessions: max(sessionsByDay[dStr] ?? 0, agg.cost > 0 ? 1 : 0),
+                        topProject: topProjectByDay[dStr]?.project ?? "general",
+                        isEstimated: agg.est
+                    ))
                 } else {
-                    topProjectByDay[d] = (p, cost)
+                    series.append(.empty(day: dStr, date: date))
                 }
             }
-            sqlite3_finalize(s)
-        }
 
-        // 3. Daily totals for last 365 days
-        struct DayAgg {
-            var inTok: Int64 = 0, outTok: Int64 = 0, crTok: Int64 = 0, ccTok: Int64 = 0
-            var cost = 0.0, saved = 0.0, claudeCost = 0.0, codexCost = 0.0, agyCost = 0.0
-            var est = false
-        }
-        var dayMap: [String: DayAgg] = [:]
-        let dailySQL = """
-        SELECT day,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), SUM(cache_saved),
-               SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
-               MAX(is_estimated)
-        FROM hourly_cube
-        WHERE day >= ?\(provClause)
-        GROUP BY day
-        """
-        if sqlite3_prepare_v2(db, dailySQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, start365Str, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cDay = sqlite3_column_text(s, 0) else { continue }
-                let d = String(cString: cDay)
-                dayMap[d] = DayAgg(
-                    inTok: sqlite3_column_int64(s, 1),
-                    outTok: sqlite3_column_int64(s, 2),
-                    crTok: sqlite3_column_int64(s, 3),
-                    ccTok: sqlite3_column_int64(s, 4),
-                    cost: sqlite3_column_double(s, 5),
-                    saved: sqlite3_column_double(s, 6),
-                    claudeCost: sqlite3_column_double(s, 7),
-                    codexCost: sqlite3_column_double(s, 8),
-                    agyCost: sqlite3_column_double(s, 9),
-                    est: sqlite3_column_int(s, 10) != 0
-                )
-            }
-            sqlite3_finalize(s)
-        }
-
-        var series: [DayActivity] = []
-        series.reserveCapacity(365)
-        var weekdayCache: [String: Int] = [:]
-        weekdayCache.reserveCapacity(365)
-        for offset in 0..<365 {
-            guard let date = cal.date(byAdding: .day, value: offset, to: start365) else { continue }
-            let dStr = fmt.string(from: date)
-            weekdayCache[dStr] = (cal.component(.weekday, from: date) + 5) % 7 // Mon=0...Sun=6
-            if let agg = dayMap[dStr] {
-                series.append(DayActivity(
-                    day: dStr,
-                    date: date,
-                    inputTokens: agg.inTok,
-                    outputTokens: agg.outTok,
-                    cacheReadTokens: agg.crTok,
-                    cacheCreateTokens: agg.ccTok,
-                    costUSD: agg.cost,
-                    cacheSavedUSD: agg.saved,
-                    claudeCostUSD: agg.claudeCost,
-                    codexCostUSD: agg.codexCost,
-                    agyCostUSD: agg.agyCost,
-                    sessions: max(sessionsByDay[dStr] ?? 0, agg.cost > 0 ? 1 : 0),
-                    topProject: topProjectByDay[dStr]?.project ?? "general",
-                    isEstimated: agg.est
-                ))
-            } else {
-                series.append(.empty(day: dStr, date: date))
-            }
-        }
-
-        // Compute current & longest streaks (consecutive active days ending today or yesterday)
-        var longest = 0, run = 0
-        for item in series {
-            if item.costUSD > 0.0001 || item.totalTokens > 0 {
-                run += 1
-                if run > longest { longest = run }
-            } else {
-                run = 0
-            }
-        }
-        var current = 0
-        var idx = series.count - 1
-        if idx >= 0 && series[idx].costUSD <= 0.0001 && series[idx].totalTokens == 0 {
-            idx -= 1
-        }
-        while idx >= 0 && (series[idx].costUSD > 0.0001 || series[idx].totalTokens > 0) {
-            current += 1
-            idx -= 1
-        }
-
-        // 4. Enriched Projects breakdown within rangeDays + 14-day sparklines
-        var projSessions: [String: Int] = [:]
-        let psSQL = "SELECT project, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ?\(provClause) GROUP BY project"
-        if sqlite3_prepare_v2(db, psSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let cp = sqlite3_column_text(s, 0) {
-                    projSessions[String(cString: cp)] = Int(sqlite3_column_int(s, 1))
+            // Compute current & longest streaks (consecutive active days ending today or yesterday)
+            var longest = 0, run = 0
+            for item in series {
+                if item.costUSD > 0.0001 || item.totalTokens > 0 {
+                    run += 1
+                    if run > longest { longest = run }
+                } else {
+                    run = 0
                 }
             }
-            sqlite3_finalize(s)
-        }
-
-        var sparkDayIndex: [String: Int] = [:]
-        sparkDayIndex.reserveCapacity(14)
-        for offset in 0..<14 {
-            if let d = cal.date(byAdding: .day, value: offset, to: sparkStart) {
-                sparkDayIndex[fmt.string(from: d)] = offset
+            var current = 0
+            var idx = series.count - 1
+            if idx >= 0 && series[idx].costUSD <= 0.0001 && series[idx].totalTokens == 0 {
+                idx -= 1
             }
-        }
-        var sparklinesByProject: [String: [Double]] = [:]
-        let sparkSQL = "SELECT project, day, SUM(cost_usd) FROM hourly_cube WHERE day >= ?\(provClause) GROUP BY project, day"
-        if sqlite3_prepare_v2(db, sparkSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, sparkStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cp = sqlite3_column_text(s, 0), let cd = sqlite3_column_text(s, 1) else { continue }
-                let dKey = String(cString: cd)
-                guard let slot = sparkDayIndex[dKey] else { continue }
-                let projName = String(cString: cp)
-                var arr = sparklinesByProject[projName] ?? Array(repeating: 0.0, count: 14)
-                arr[slot] = sqlite3_column_double(s, 2)
-                sparklinesByProject[projName] = arr
+            while idx >= 0 && (series[idx].costUSD > 0.0001 || series[idx].totalTokens > 0) {
+                current += 1
+                idx -= 1
             }
-            sqlite3_finalize(s)
-        }
 
-        var projects: [ProjectStat] = []
-        let projSQL = """
-        SELECT project,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), SUM(cache_saved),
-               SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
-               SUM(turns),
-               MAX(day)
-        FROM hourly_cube
-        WHERE day >= ?\(provClause)
-        GROUP BY project
-        ORDER BY SUM(cost_usd) DESC
-        LIMIT 60
-        """
-        if sqlite3_prepare_v2(db, projSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cp = sqlite3_column_text(s, 0) else { continue }
-                let name = String(cString: cp)
-                let inTok = sqlite3_column_int64(s, 1)
-                let outTok = sqlite3_column_int64(s, 2)
-                let crTok = sqlite3_column_int64(s, 3)
-                let ccTok = sqlite3_column_int64(s, 4)
-                let turns = sqlite3_column_int64(s, 10)
-                let lastActiveDay = sqlite3_column_text(s, 11).map { String(cString: $0) }
-                let cacheDenom = inTok + crTok + ccTok
-                let cacheHitRate = cacheDenom > 0 ? Double(crTok) / Double(cacheDenom) : 0.0
-                let rawSessions = projSessions[name] ?? 0
-                let resolvedSessions = rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0)
-
-                projects.append(ProjectStat(
-                    project: name,
-                    totalTokens: inTok + outTok + crTok + ccTok,
-                    costUSD: sqlite3_column_double(s, 5),
-                    cacheSavedUSD: sqlite3_column_double(s, 6),
-                    claudeCostUSD: sqlite3_column_double(s, 7),
-                    codexCostUSD: sqlite3_column_double(s, 8),
-                    agyCostUSD: sqlite3_column_double(s, 9),
-                    sessions: resolvedSessions,
-                    turns: turns,
-                    cacheHitRate: cacheHitRate,
-                    lastActiveDay: lastActiveDay,
-                    dailyCosts: sparklinesByProject[name] ?? Array(repeating: 0.0, count: 14)
-                ))
+            // 4. Enriched Projects breakdown within rangeDays + 14-day sparklines
+            var projSessions: [String: Int] = [:]
+            let psSQL = "SELECT project, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ? AND day <= ?\(provClause) GROUP BY +project"
+            if sqlite3_prepare_v2(db, psSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    if let cp = sqlite3_column_text(s, 0) {
+                        projSessions[String(cString: cp)] = Int(sqlite3_column_int(s, 1))
+                    }
+                }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        // 5. Enriched Models breakdown within rangeDays
-        var models: [ModelStat] = []
-        let modelSQL = """
-        SELECT model, provider,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), MAX(is_estimated),
-               SUM(turns), SUM(cache_saved)
-        FROM hourly_cube
-        WHERE day >= ?\(provClause)
-        GROUP BY model, provider
-        ORDER BY SUM(cost_usd) DESC
-        LIMIT 40
-        """
-        if sqlite3_prepare_v2(db, modelSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
-                let inTok = sqlite3_column_int64(s, 2)
-                let outTok = sqlite3_column_int64(s, 3)
-                let crTok = sqlite3_column_int64(s, 4)
-                let ccTok = sqlite3_column_int64(s, 5)
-                let cacheDenom = inTok + crTok + ccTok
-                let cacheHitRate = cacheDenom > 0 ? Double(crTok) / Double(cacheDenom) : 0.0
-
-                models.append(ModelStat(
-                    model: String(cString: cm),
-                    provider: String(cString: cp),
-                    inputTokens: inTok,
-                    outputTokens: outTok,
-                    cacheReadTokens: crTok,
-                    cacheCreateTokens: ccTok,
-                    costUSD: sqlite3_column_double(s, 6),
-                    isEstimated: sqlite3_column_int(s, 7) != 0,
-                    turns: sqlite3_column_int64(s, 8),
-                    cacheSavedUSD: sqlite3_column_double(s, 9),
-                    cacheHitRate: cacheHitRate
-                ))
+            var sparkDayIndex: [String: Int] = [:]
+            sparkDayIndex.reserveCapacity(14)
+            for offset in 0..<14 {
+                if let d = cal.date(byAdding: .day, value: offset, to: sparkStart) {
+                    sparkDayIndex[Self.formatDayKey(d, calendar: cal)] = offset
+                }
             }
-            sqlite3_finalize(s)
+            var sparklinesByProject: [String: [Double]] = [:]
+            let sparkSQL = "SELECT project, day, SUM(cost_usd) FROM hourly_cube WHERE day >= ? AND day <= ?\(provClause) GROUP BY +project, +day"
+            if sqlite3_prepare_v2(db, sparkSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, sparkStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cp = sqlite3_column_text(s, 0), let cd = sqlite3_column_text(s, 1) else { continue }
+                    let dKey = String(cString: cd)
+                    guard let slot = sparkDayIndex[dKey] else { continue }
+                    let projName = String(cString: cp)
+                    var arr = sparklinesByProject[projName] ?? Array(repeating: 0.0, count: 14)
+                    arr[slot] = sqlite3_column_double(s, 2)
+                    sparklinesByProject[projName] = arr
+                }
+                sqlite3_finalize(s)
+            }
+
+            var projects: [ProjectStat] = []
+            let projSQL = """
+            SELECT project,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), SUM(cache_saved),
+                   SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
+                   SUM(turns),
+                   MAX(day)
+            FROM hourly_cube
+            WHERE day >= ? AND day <= ?\(provClause)
+            GROUP BY +project
+            ORDER BY SUM(cost_usd) DESC
+            LIMIT 60
+            """
+            if sqlite3_prepare_v2(db, projSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cp = sqlite3_column_text(s, 0) else { continue }
+                    let name = String(cString: cp)
+                    let inTok = sqlite3_column_int64(s, 1)
+                    let outTok = sqlite3_column_int64(s, 2)
+                    let crTok = sqlite3_column_int64(s, 3)
+                    let ccTok = sqlite3_column_int64(s, 4)
+                    let turns = sqlite3_column_int64(s, 10)
+                    let lastActiveDay = sqlite3_column_text(s, 11).map { String(cString: $0) }
+                    let cacheDenom = inTok + crTok + ccTok
+                    let cacheHitRate = cacheDenom > 0 ? Double(crTok) / Double(cacheDenom) : 0.0
+                    let rawSessions = projSessions[name] ?? 0
+                    let resolvedSessions = rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0)
+
+                    projects.append(ProjectStat(
+                        project: name,
+                        totalTokens: inTok + outTok + crTok + ccTok,
+                        costUSD: sqlite3_column_double(s, 5),
+                        cacheSavedUSD: sqlite3_column_double(s, 6),
+                        claudeCostUSD: sqlite3_column_double(s, 7),
+                        codexCostUSD: sqlite3_column_double(s, 8),
+                        agyCostUSD: sqlite3_column_double(s, 9),
+                        sessions: resolvedSessions,
+                        turns: turns,
+                        cacheHitRate: cacheHitRate,
+                        lastActiveDay: lastActiveDay,
+                        dailyCosts: sparklinesByProject[name] ?? Array(repeating: 0.0, count: 14)
+                    ))
+                }
+                sqlite3_finalize(s)
+            }
+
+            // 5. Enriched Models breakdown within rangeDays
+            var models: [ModelStat] = []
+            let modelSQL = """
+            SELECT model, provider,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), MAX(is_estimated),
+                   SUM(turns), SUM(cache_saved)
+            FROM hourly_cube
+            WHERE day >= ? AND day <= ?\(provClause)
+            GROUP BY model, provider
+            ORDER BY SUM(cost_usd) DESC
+            LIMIT 40
+            """
+            if sqlite3_prepare_v2(db, modelSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
+                    let inTok = sqlite3_column_int64(s, 2)
+                    let outTok = sqlite3_column_int64(s, 3)
+                    let crTok = sqlite3_column_int64(s, 4)
+                    let ccTok = sqlite3_column_int64(s, 5)
+                    let cacheDenom = inTok + crTok + ccTok
+                    let cacheHitRate = cacheDenom > 0 ? Double(crTok) / Double(cacheDenom) : 0.0
+
+                    models.append(ModelStat(
+                        model: String(cString: cm),
+                        provider: String(cString: cp),
+                        inputTokens: inTok,
+                        outputTokens: outTok,
+                        cacheReadTokens: crTok,
+                        cacheCreateTokens: ccTok,
+                        costUSD: sqlite3_column_double(s, 6),
+                        isEstimated: sqlite3_column_int(s, 7) != 0,
+                        turns: sqlite3_column_int64(s, 8),
+                        cacheSavedUSD: sqlite3_column_double(s, 9),
+                        cacheHitRate: cacheHitRate
+                    ))
+                }
+                sqlite3_finalize(s)
+            }
+
+            // 6. Precomputed Deep Analytics (AnalyticsSummary)
+            let todayActivity = series.last(where: { $0.day == todayStr }) ?? .empty(day: todayStr, date: todayStart)
+            let analytics = buildAnalyticsSummary(
+                db: db,
+                now: now,
+                calendar: cal,
+                series: series,
+                todayActivity: todayActivity,
+                weekdayCache: weekdayCache,
+                effectiveRangeDays: effectiveRangeDays,
+                rangeStartStr: rangeStartStr,
+                todayStr: todayStr,
+                prevStartStr: prevStartStr,
+                prevEndStr: prevEndStr,
+                provClause: provClause
+            )
+
+            return UsageSnapshot(
+                generatedAt: now,
+                dailySeries: series,
+                today: todayActivity,
+                currentStreakDays: current,
+                longestStreakDays: longest,
+                projects: projects,
+                models: models,
+                quotas: quotas,
+                ingestion: ingestion,
+                analytics: analytics
+            )
         }
-
-        // 6. Precomputed Deep Analytics (AnalyticsSummary)
-        let todayActivity = series.last(where: { $0.day == todayStr }) ?? .empty(day: todayStr, date: todayStart)
-        let analytics = buildAnalyticsSummary(
-            db: db,
-            now: now,
-            calendar: cal,
-            series: series,
-            todayActivity: todayActivity,
-            weekdayCache: weekdayCache,
-            effectiveRangeDays: effectiveRangeDays,
-            rangeStartStr: rangeStartStr,
-            prevStartStr: prevStartStr,
-            prevEndStr: prevEndStr,
-            provClause: provClause
-        )
-
-        return UsageSnapshot(
-            generatedAt: now,
-            dailySeries: series,
-            today: todayActivity,
-            currentStreakDays: current,
-            longestStreakDays: longest,
-            projects: projects,
-            models: models,
-            quotas: quotas,
-            ingestion: ingestion,
-            analytics: analytics
-        )
     }
 
     private func buildAnalyticsSummary(
@@ -1164,6 +1217,7 @@ public final class RollupStore: @unchecked Sendable {
         weekdayCache initialWeekdayCache: [String: Int],
         effectiveRangeDays: Int,
         rangeStartStr: String,
+        todayStr: String,
         prevStartStr: String,
         prevEndStr: String,
         provClause: String
@@ -1189,11 +1243,12 @@ public final class RollupStore: @unchecked Sendable {
                SUM(input_tok + output_tok + cache_read + cache_create),
                SUM(turns)
         FROM hourly_cube
-        WHERE day >= ?\(provClause)
+        WHERE day >= ? AND day <= ?\(provClause)
         GROUP BY day, hour
         """
         if sqlite3_prepare_v2(db, rhythmSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
             sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             while sqlite3_step(s) == SQLITE_ROW {
                 guard let cDay = sqlite3_column_text(s, 0) else { continue }
                 let dayKey = String(cString: cDay)
@@ -1272,10 +1327,11 @@ public final class RollupStore: @unchecked Sendable {
                COALESCE(SUM(turns), 0),
                COALESCE(SUM(CASE WHEN is_estimated != 0 THEN cost_usd ELSE 0 END), 0)
         FROM hourly_cube
-        WHERE day >= ?\(provClause)
+        WHERE day >= ? AND day <= ?\(provClause)
         """
         if sqlite3_prepare_v2(db, curTotalsSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
             sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             if sqlite3_step(s) == SQLITE_ROW {
                 curIn = sqlite3_column_int64(s, 0)
                 curOut = sqlite3_column_int64(s, 1)
@@ -1291,9 +1347,10 @@ public final class RollupStore: @unchecked Sendable {
         let curTotalTokens = curIn + curOut + curCR + curCC
 
         var curSessions = 0
-        let curSesSQL = "SELECT COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ?\(provClause)"
+        let curSesSQL = "SELECT COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ? AND day <= ?\(provClause)"
         if sqlite3_prepare_v2(db, curSesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
             sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             if sqlite3_step(s) == SQLITE_ROW {
                 curSessions = Int(sqlite3_column_int(s, 0))
             }
@@ -1396,33 +1453,39 @@ public final class RollupStore: @unchecked Sendable {
             cacheHitRate: cacheDenom > 0 ? (Double(curCR) / Double(cacheDenom)) : 0.0,
             effectiveCacheDiscount: grossEquivalent > 0 ? (curSaved / grossEquivalent) : 0.0,
             grossAPIEquivalentUSD: grossEquivalent,
-            outputToInputRatio: (curOut > 0 || curIn > 0) ? (Double(curOut) / Double(max(1, curIn))) : 0.0,
+            outputToInputRatio: cacheDenom > 0 ? (Double(curOut) / Double(cacheDenom)) : 0.0,
             estimatedCostShare: curCost > 0.000001 ? (curEstCost / curCost) : 0.0,
             cacheReadTokens: curCR,
             cacheCreateTokens: curCC
         )
 
-        // 6f. Provider Summaries (ALWAYS unfiltered across ALL providers; lastActiveDay across full DB)
+        // 6f. Provider Summaries (ALWAYS unfiltered across ALL providers; lastActiveDay across full DB via O(log N) seeks)
         var lastActiveByProvider: [String: String] = [:]
         let lastActiveSQL = """
-        SELECT provider, MAX(day)
+        SELECT day
         FROM hourly_cube
-        WHERE cost_usd > 0 OR (input_tok + output_tok + cache_read + cache_create) > 0
-        GROUP BY provider
+        WHERE provider = ? AND day <= ?
+          AND (cost_usd > 0 OR (input_tok + output_tok + cache_read + cache_create) > 0)
+        ORDER BY day DESC
+        LIMIT 1
         """
         if sqlite3_prepare_v2(db, lastActiveSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let cp = sqlite3_column_text(s, 0), let cd = sqlite3_column_text(s, 1) {
-                    lastActiveByProvider[String(cString: cp)] = String(cString: cd)
+            defer { sqlite3_finalize(s) }
+            for kind in ProviderKind.allCases {
+                sqlite3_reset(s)
+                sqlite3_bind_text(s, 1, kind.rawValue, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                if sqlite3_step(s) == SQLITE_ROW, let cd = sqlite3_column_text(s, 0) {
+                    lastActiveByProvider[kind.rawValue] = String(cString: cd)
                 }
             }
-            sqlite3_finalize(s)
         }
 
         var sessionsByProvider: [String: Int] = [:]
-        let provSesSQL = "SELECT provider, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ? GROUP BY provider"
+        let provSesSQL = "SELECT provider, COUNT(DISTINCT session_id) FROM day_sessions WHERE day >= ? AND day <= ? GROUP BY +provider"
         if sqlite3_prepare_v2(db, provSesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
             sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             while sqlite3_step(s) == SQLITE_ROW {
                 if let cp = sqlite3_column_text(s, 0) {
                     sessionsByProvider[String(cString: cp)] = Int(sqlite3_column_int(s, 1))
@@ -1443,11 +1506,12 @@ public final class RollupStore: @unchecked Sendable {
                SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
                SUM(cost_usd), SUM(cache_saved), SUM(turns)
         FROM hourly_cube
-        WHERE day >= ?
-        GROUP BY provider
+        WHERE day >= ? AND day <= ?
+        GROUP BY +provider
         """
         if sqlite3_prepare_v2(db, provRangeSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
             sqlite3_bind_text(s, 1, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(s, 2, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             while sqlite3_step(s) == SQLITE_ROW {
                 guard let cp = sqlite3_column_text(s, 0) else { continue }
                 let key = String(cString: cp)
@@ -1529,7 +1593,8 @@ public final class RollupStore: @unchecked Sendable {
     public func fetchProjectDetail(
         project: String,
         rangeDays: Int,
-        provider: ProviderFilter
+        provider: ProviderFilter,
+        now: Date = Date()
     ) -> ProjectDetailBreakdown {
         guard let db else {
             return ProjectDetailBreakdown(
@@ -1550,285 +1615,308 @@ public final class RollupStore: @unchecked Sendable {
             )
         }
 
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
-        let fmt = DateFormatter()
-        fmt.calendar = cal
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
+        return withReadTransaction {
+            let cal = Self.localGregorianCalendar()
+            let todayStart = cal.startOfDay(for: now)
 
-        let effectiveRangeDays = max(1, rangeDays)
-        let rangeStart = cal.date(byAdding: .day, value: -(effectiveRangeDays - 1), to: todayStart) ?? todayStart
-        let rangeStartStr = fmt.string(from: rangeStart)
-        let provClause = provider.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
+            let effectiveRangeDays = max(1, rangeDays)
+            let rangeStart = cal.date(byAdding: .day, value: -(effectiveRangeDays - 1), to: todayStart) ?? todayStart
+            let rangeStartStr = Self.formatDayKey(rangeStart, calendar: cal)
+            let todayStr = Self.formatDayKey(todayStart, calendar: cal)
+            let provClause = provider.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
 
-        var stmt: OpaquePointer?
+            var stmt: OpaquePointer?
 
-        // 1. Aggregate project totals + provider split + lastActiveDay
-        var inTok: Int64 = 0, outTok: Int64 = 0, crTok: Int64 = 0, ccTok: Int64 = 0
-        var totalCost = 0.0, cacheSaved = 0.0
-        var turns: Int64 = 0
-        var claudeCost = 0.0, codexCost = 0.0, agyCost = 0.0
-        var lastActiveDay: String?
+            // 1. Aggregate project totals + provider split + lastActiveDay
+            var inTok: Int64 = 0, outTok: Int64 = 0, crTok: Int64 = 0, ccTok: Int64 = 0
+            var totalCost = 0.0, cacheSaved = 0.0
+            var turns: Int64 = 0
+            var claudeCost = 0.0, codexCost = 0.0, agyCost = 0.0
+            var lastActiveDay: String?
 
-        let totSQL = """
-        SELECT COALESCE(SUM(input_tok), 0), COALESCE(SUM(output_tok), 0),
-               COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_create), 0),
-               COALESCE(SUM(cost_usd), 0), COALESCE(SUM(cache_saved), 0),
-               COALESCE(SUM(turns), 0),
-               COALESCE(SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END), 0),
-               MAX(day)
-        FROM hourly_cube
-        WHERE project = ? AND day >= ?\(provClause)
-        """
-        if sqlite3_prepare_v2(db, totSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            if sqlite3_step(s) == SQLITE_ROW {
-                inTok = sqlite3_column_int64(s, 0)
-                outTok = sqlite3_column_int64(s, 1)
-                crTok = sqlite3_column_int64(s, 2)
-                ccTok = sqlite3_column_int64(s, 3)
-                totalCost = sqlite3_column_double(s, 4)
-                cacheSaved = sqlite3_column_double(s, 5)
-                turns = sqlite3_column_int64(s, 6)
-                claudeCost = sqlite3_column_double(s, 7)
-                codexCost = sqlite3_column_double(s, 8)
-                agyCost = sqlite3_column_double(s, 9)
-                lastActiveDay = sqlite3_column_text(s, 10).map { String(cString: $0) }
-            }
-            sqlite3_finalize(s)
-        }
-
-        let totalTokens = inTok + outTok + crTok + ccTok
-        let cacheDenom = inTok + crTok + ccTok
-        let cacheHitRate = cacheDenom > 0 ? (Double(crTok) / Double(cacheDenom)) : 0.0
-
-        // 2. Distinct sessions
-        var rawSessions = 0
-        let sesSQL = "SELECT COUNT(DISTINCT session_id) FROM day_sessions WHERE project = ? AND day >= ?\(provClause)"
-        if sqlite3_prepare_v2(db, sesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            if sqlite3_step(s) == SQLITE_ROW {
-                rawSessions = Int(sqlite3_column_int(s, 0))
-            }
-            sqlite3_finalize(s)
-        }
-        let sessions = rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0)
-
-        // 3. Daily series (dense calendar series across rangeDays for clean time-axis charts)
-        var dayPointsByKey: [String: ProjectDayPoint] = [:]
-        let daySQL = """
-        SELECT day, SUM(cost_usd), SUM(input_tok + output_tok + cache_read + cache_create), SUM(turns)
-        FROM hourly_cube
-        WHERE project = ? AND day >= ?\(provClause)
-        GROUP BY day
-        ORDER BY day ASC
-        """
-        if sqlite3_prepare_v2(db, daySQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cd = sqlite3_column_text(s, 0) else { continue }
-                let dKey = String(cString: cd)
-                dayPointsByKey[dKey] = ProjectDayPoint(
-                    dayKey: dKey,
-                    costUSD: sqlite3_column_double(s, 1),
-                    tokens: sqlite3_column_int64(s, 2),
-                    turns: sqlite3_column_int64(s, 3)
-                )
-            }
-            sqlite3_finalize(s)
-        }
-
-        let denseDays = min(effectiveRangeDays, 365)
-        var dailySeries: [ProjectDayPoint] = []
-        dailySeries.reserveCapacity(denseDays)
-        for offset in 0..<denseDays {
-            guard let date = cal.date(byAdding: .day, value: offset, to: rangeStart) else { continue }
-            let dKey = fmt.string(from: date)
-            dailySeries.append(dayPointsByKey[dKey] ?? ProjectDayPoint(dayKey: dKey, costUSD: 0, tokens: 0, turns: 0))
-        }
-
-        // 4. Top 10 models in range for this project
-        var topModels: [ModelStat] = []
-        let modSQL = """
-        SELECT model, provider,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), MAX(is_estimated),
-               SUM(turns), SUM(cache_saved)
-        FROM hourly_cube
-        WHERE project = ? AND day >= ?\(provClause)
-        GROUP BY model, provider
-        ORDER BY SUM(cost_usd) DESC
-        LIMIT 10
-        """
-        if sqlite3_prepare_v2(db, modSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
-                let mIn = sqlite3_column_int64(s, 2)
-                let mOut = sqlite3_column_int64(s, 3)
-                let mCR = sqlite3_column_int64(s, 4)
-                let mCC = sqlite3_column_int64(s, 5)
-                let mDenom = mIn + mCR + mCC
-                topModels.append(ModelStat(
-                    model: String(cString: cm),
-                    provider: String(cString: cp),
-                    inputTokens: mIn,
-                    outputTokens: mOut,
-                    cacheReadTokens: mCR,
-                    cacheCreateTokens: mCC,
-                    costUSD: sqlite3_column_double(s, 6),
-                    isEstimated: sqlite3_column_int(s, 7) != 0,
-                    turns: sqlite3_column_int64(s, 8),
-                    cacheSavedUSD: sqlite3_column_double(s, 9),
-                    cacheHitRate: mDenom > 0 ? (Double(mCR) / Double(mDenom)) : 0.0
-                ))
-            }
-            sqlite3_finalize(s)
-        }
-
-        // 5. 24-element hourly cost array
-        var hourlyCosts = Array(repeating: 0.0, count: 24)
-        let hrSQL = """
-        SELECT hour, SUM(cost_usd)
-        FROM hourly_cube
-        WHERE project = ? AND day >= ?\(provClause)
-        GROUP BY hour
-        """
-        if sqlite3_prepare_v2(db, hrSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                let h = Int(sqlite3_column_int(s, 0))
-                if h >= 0 && h < 24 {
-                    hourlyCosts[h] = sqlite3_column_double(s, 1)
+            let totSQL = """
+            SELECT COALESCE(SUM(input_tok), 0), COALESCE(SUM(output_tok), 0),
+                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_create), 0),
+                   COALESCE(SUM(cost_usd), 0), COALESCE(SUM(cache_saved), 0),
+                   COALESCE(SUM(turns), 0),
+                   COALESCE(SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END), 0),
+                   MAX(day)
+            FROM hourly_cube
+            WHERE project = ? AND day >= ? AND day <= ?\(provClause)
+            """
+            if sqlite3_prepare_v2(db, totSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 3, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                if sqlite3_step(s) == SQLITE_ROW {
+                    inTok = sqlite3_column_int64(s, 0)
+                    outTok = sqlite3_column_int64(s, 1)
+                    crTok = sqlite3_column_int64(s, 2)
+                    ccTok = sqlite3_column_int64(s, 3)
+                    totalCost = sqlite3_column_double(s, 4)
+                    cacheSaved = sqlite3_column_double(s, 5)
+                    turns = sqlite3_column_int64(s, 6)
+                    claudeCost = sqlite3_column_double(s, 7)
+                    codexCost = sqlite3_column_double(s, 8)
+                    agyCost = sqlite3_column_double(s, 9)
+                    lastActiveDay = sqlite3_column_text(s, 10).map { String(cString: $0) }
                 }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        return ProjectDetailBreakdown(
-            project: project,
-            totalCostUSD: totalCost,
-            totalTokens: totalTokens,
-            cacheSavedUSD: cacheSaved,
-            turns: turns,
-            sessions: sessions,
-            cacheHitRate: cacheHitRate,
-            lastActiveDay: lastActiveDay,
-            claudeCostUSD: claudeCost,
-            codexCostUSD: codexCost,
-            agyCostUSD: agyCost,
-            dailySeries: dailySeries,
-            topModels: topModels,
-            hourlyCosts: hourlyCosts
-        )
+            let totalTokens = inTok + outTok + crTok + ccTok
+            let cacheDenom = inTok + crTok + ccTok
+            let cacheHitRate = cacheDenom > 0 ? (Double(crTok) / Double(cacheDenom)) : 0.0
+
+            // 2. Distinct sessions
+            var rawSessions = 0
+            let sesSQL = "SELECT COUNT(DISTINCT session_id) FROM day_sessions WHERE project = ? AND day >= ? AND day <= ?\(provClause)"
+            if sqlite3_prepare_v2(db, sesSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 3, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                if sqlite3_step(s) == SQLITE_ROW {
+                    rawSessions = Int(sqlite3_column_int(s, 0))
+                }
+                sqlite3_finalize(s)
+            }
+            let sessions = rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0)
+
+            // 3. Daily series (dense calendar series ending today across min(rangeDays, 365) days)
+            var dayPointsByKey: [String: ProjectDayPoint] = [:]
+            let daySQL = """
+            SELECT day, SUM(cost_usd), SUM(input_tok + output_tok + cache_read + cache_create), SUM(turns)
+            FROM hourly_cube
+            WHERE project = ? AND day >= ? AND day <= ?\(provClause)
+            GROUP BY day
+            ORDER BY day ASC
+            """
+            if sqlite3_prepare_v2(db, daySQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 3, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cd = sqlite3_column_text(s, 0) else { continue }
+                    let dKey = String(cString: cd)
+                    dayPointsByKey[dKey] = ProjectDayPoint(
+                        dayKey: dKey,
+                        costUSD: sqlite3_column_double(s, 1),
+                        tokens: sqlite3_column_int64(s, 2),
+                        turns: sqlite3_column_int64(s, 3)
+                    )
+                }
+                sqlite3_finalize(s)
+            }
+
+            let denseDays = min(effectiveRangeDays, 365)
+            let denseStart = cal.date(byAdding: .day, value: -(denseDays - 1), to: todayStart) ?? todayStart
+            var dailySeries: [ProjectDayPoint] = []
+            dailySeries.reserveCapacity(denseDays)
+            for offset in 0..<denseDays {
+                guard let date = cal.date(byAdding: .day, value: offset, to: denseStart) else { continue }
+                let dKey = Self.formatDayKey(date, calendar: cal)
+                dailySeries.append(dayPointsByKey[dKey] ?? ProjectDayPoint(dayKey: dKey, costUSD: 0, tokens: 0, turns: 0))
+            }
+
+            // 4. Top 10 models in range for this project
+            var topModels: [ModelStat] = []
+            let modSQL = """
+            SELECT model, provider,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), MAX(is_estimated),
+                   SUM(turns), SUM(cache_saved)
+            FROM hourly_cube
+            WHERE project = ? AND day >= ? AND day <= ?\(provClause)
+            GROUP BY model, provider
+            ORDER BY SUM(cost_usd) DESC
+            LIMIT 10
+            """
+            if sqlite3_prepare_v2(db, modSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 3, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
+                    let mIn = sqlite3_column_int64(s, 2)
+                    let mOut = sqlite3_column_int64(s, 3)
+                    let mCR = sqlite3_column_int64(s, 4)
+                    let mCC = sqlite3_column_int64(s, 5)
+                    let mDenom = mIn + mCR + mCC
+                    topModels.append(ModelStat(
+                        model: String(cString: cm),
+                        provider: String(cString: cp),
+                        inputTokens: mIn,
+                        outputTokens: mOut,
+                        cacheReadTokens: mCR,
+                        cacheCreateTokens: mCC,
+                        costUSD: sqlite3_column_double(s, 6),
+                        isEstimated: sqlite3_column_int(s, 7) != 0,
+                        turns: sqlite3_column_int64(s, 8),
+                        cacheSavedUSD: sqlite3_column_double(s, 9),
+                        cacheHitRate: mDenom > 0 ? (Double(mCR) / Double(mDenom)) : 0.0
+                    ))
+                }
+                sqlite3_finalize(s)
+            }
+
+            // 5. 24-element hourly cost array
+            var hourlyCosts = Array(repeating: 0.0, count: 24)
+            let hrSQL = """
+            SELECT hour, SUM(cost_usd)
+            FROM hourly_cube
+            WHERE project = ? AND day >= ? AND day <= ?\(provClause)
+            GROUP BY hour
+            """
+            if sqlite3_prepare_v2(db, hrSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, project, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 2, rangeStartStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                sqlite3_bind_text(s, 3, todayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    let h = Int(sqlite3_column_int(s, 0))
+                    if h >= 0 && h < 24 {
+                        hourlyCosts[h] = sqlite3_column_double(s, 1)
+                    }
+                }
+                sqlite3_finalize(s)
+            }
+
+            return ProjectDetailBreakdown(
+                project: project,
+                totalCostUSD: totalCost,
+                totalTokens: totalTokens,
+                cacheSavedUSD: cacheSaved,
+                turns: turns,
+                sessions: sessions,
+                cacheHitRate: cacheHitRate,
+                lastActiveDay: lastActiveDay,
+                claudeCostUSD: claudeCost,
+                codexCostUSD: codexCost,
+                agyCostUSD: agyCost,
+                dailySeries: dailySeries,
+                topModels: topModels,
+                hourlyCosts: hourlyCosts
+            )
+        }
     }
 
     public func dayBreakdown(for day: DayActivity, providerFilter: ProviderFilter = .all) -> DayDetailBreakdown {
         guard let db else { return DayDetailBreakdown(day: day, projects: [], models: []) }
-        let provClause = providerFilter.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
 
-        var projSessions: [String: Int] = [:]
-        var stmt: OpaquePointer?
-        let psSQL = "SELECT project, COUNT(DISTINCT session_id) FROM day_sessions WHERE day = ?\(provClause) GROUP BY project"
-        if sqlite3_prepare_v2(db, psSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let cp = sqlite3_column_text(s, 0) {
-                    projSessions[String(cString: cp)] = Int(sqlite3_column_int(s, 1))
+        return withReadTransaction {
+            let provClause = providerFilter.providerRawValue.map { " AND provider = '\($0)'" } ?? ""
+
+            var projSessions: [String: Int] = [:]
+            var stmt: OpaquePointer?
+            let psSQL = "SELECT project, COUNT(DISTINCT session_id) FROM day_sessions WHERE day = ?\(provClause) GROUP BY project"
+            if sqlite3_prepare_v2(db, psSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    if let cp = sqlite3_column_text(s, 0) {
+                        projSessions[String(cString: cp)] = Int(sqlite3_column_int(s, 1))
+                    }
                 }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        var projects: [ProjectStat] = []
-        let pSQL = """
-        SELECT project,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), SUM(cache_saved),
-               SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
-               SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
-               SUM(turns)
-        FROM hourly_cube
-        WHERE day = ?\(provClause)
-        GROUP BY project
-        ORDER BY SUM(cost_usd) DESC
-        """
-        if sqlite3_prepare_v2(db, pSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cp = sqlite3_column_text(s, 0) else { continue }
-                let projName = String(cString: cp)
-                let inTok = sqlite3_column_int64(s, 1)
-                let outTok = sqlite3_column_int64(s, 2)
-                let crTok = sqlite3_column_int64(s, 3)
-                let ccTok = sqlite3_column_int64(s, 4)
-                let turns = sqlite3_column_int64(s, 10)
-                let cDenom = inTok + crTok + ccTok
-                let rawSessions = projSessions[projName] ?? 0
-                projects.append(ProjectStat(
-                    project: projName,
-                    totalTokens: inTok + outTok + crTok + ccTok,
-                    costUSD: sqlite3_column_double(s, 5),
-                    cacheSavedUSD: sqlite3_column_double(s, 6),
-                    claudeCostUSD: sqlite3_column_double(s, 7),
-                    codexCostUSD: sqlite3_column_double(s, 8),
-                    agyCostUSD: sqlite3_column_double(s, 9),
-                    sessions: rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0),
-                    turns: turns,
-                    cacheHitRate: cDenom > 0 ? (Double(crTok) / Double(cDenom)) : 0.0,
-                    lastActiveDay: day.day
-                ))
+            var projects: [ProjectStat] = []
+            let pSQL = """
+            SELECT project,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), SUM(cache_saved),
+                   SUM(CASE WHEN provider='claude' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='codex' THEN cost_usd ELSE 0 END),
+                   SUM(CASE WHEN provider='antigravity' THEN cost_usd ELSE 0 END),
+                   SUM(turns)
+            FROM hourly_cube
+            WHERE day = ?\(provClause)
+            GROUP BY project
+            ORDER BY SUM(cost_usd) DESC
+            """
+            if sqlite3_prepare_v2(db, pSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cp = sqlite3_column_text(s, 0) else { continue }
+                    let projName = String(cString: cp)
+                    let inTok = sqlite3_column_int64(s, 1)
+                    let outTok = sqlite3_column_int64(s, 2)
+                    let crTok = sqlite3_column_int64(s, 3)
+                    let ccTok = sqlite3_column_int64(s, 4)
+                    let turns = sqlite3_column_int64(s, 10)
+                    let cDenom = inTok + crTok + ccTok
+                    let rawSessions = projSessions[projName] ?? 0
+                    projects.append(ProjectStat(
+                        project: projName,
+                        totalTokens: inTok + outTok + crTok + ccTok,
+                        costUSD: sqlite3_column_double(s, 5),
+                        cacheSavedUSD: sqlite3_column_double(s, 6),
+                        claudeCostUSD: sqlite3_column_double(s, 7),
+                        codexCostUSD: sqlite3_column_double(s, 8),
+                        agyCostUSD: sqlite3_column_double(s, 9),
+                        sessions: rawSessions > 0 ? rawSessions : (turns > 0 ? 1 : 0),
+                        turns: turns,
+                        cacheHitRate: cDenom > 0 ? (Double(crTok) / Double(cDenom)) : 0.0,
+                        lastActiveDay: day.day
+                    ))
+                }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        var models: [ModelStat] = []
-        let mSQL = """
-        SELECT model, provider,
-               SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
-               SUM(cost_usd), MAX(is_estimated),
-               SUM(turns), SUM(cache_saved)
-        FROM hourly_cube
-        WHERE day = ?\(provClause)
-        GROUP BY model, provider
-        ORDER BY SUM(cost_usd) DESC
-        """
-        if sqlite3_prepare_v2(db, mSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-            sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
-            while sqlite3_step(s) == SQLITE_ROW {
-                guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
-                let inTok = sqlite3_column_int64(s, 2)
-                let outTok = sqlite3_column_int64(s, 3)
-                let crTok = sqlite3_column_int64(s, 4)
-                let ccTok = sqlite3_column_int64(s, 5)
-                let cDenom = inTok + crTok + ccTok
-                models.append(ModelStat(
-                    model: String(cString: cm),
-                    provider: String(cString: cp),
-                    inputTokens: inTok,
-                    outputTokens: outTok,
-                    cacheReadTokens: crTok,
-                    cacheCreateTokens: ccTok,
-                    costUSD: sqlite3_column_double(s, 6),
-                    isEstimated: sqlite3_column_int(s, 7) != 0,
-                    turns: sqlite3_column_int64(s, 8),
-                    cacheSavedUSD: sqlite3_column_double(s, 9),
-                    cacheHitRate: cDenom > 0 ? (Double(crTok) / Double(cDenom)) : 0.0
-                ))
+            var models: [ModelStat] = []
+            let mSQL = """
+            SELECT model, provider,
+                   SUM(input_tok), SUM(output_tok), SUM(cache_read), SUM(cache_create),
+                   SUM(cost_usd), MAX(is_estimated),
+                   SUM(turns), SUM(cache_saved)
+            FROM hourly_cube
+            WHERE day = ?\(provClause)
+            GROUP BY model, provider
+            ORDER BY SUM(cost_usd) DESC
+            """
+            if sqlite3_prepare_v2(db, mSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                sqlite3_bind_text(s, 1, day.day, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                while sqlite3_step(s) == SQLITE_ROW {
+                    guard let cm = sqlite3_column_text(s, 0), let cp = sqlite3_column_text(s, 1) else { continue }
+                    let inTok = sqlite3_column_int64(s, 2)
+                    let outTok = sqlite3_column_int64(s, 3)
+                    let crTok = sqlite3_column_int64(s, 4)
+                    let ccTok = sqlite3_column_int64(s, 5)
+                    let cDenom = inTok + crTok + ccTok
+                    models.append(ModelStat(
+                        model: String(cString: cm),
+                        provider: String(cString: cp),
+                        inputTokens: inTok,
+                        outputTokens: outTok,
+                        cacheReadTokens: crTok,
+                        cacheCreateTokens: ccTok,
+                        costUSD: sqlite3_column_double(s, 6),
+                        isEstimated: sqlite3_column_int(s, 7) != 0,
+                        turns: sqlite3_column_int64(s, 8),
+                        cacheSavedUSD: sqlite3_column_double(s, 9),
+                        cacheHitRate: cDenom > 0 ? (Double(crTok) / Double(cDenom)) : 0.0
+                    ))
+                }
+                sqlite3_finalize(s)
             }
-            sqlite3_finalize(s)
-        }
 
-        return DayDetailBreakdown(day: day, projects: projects, models: models)
+            return DayDetailBreakdown(day: day, projects: projects, models: models)
+        }
+    }
+
+    private static func localGregorianCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }
+
+    private static func formatDayKey(_ date: Date, calendar cal: Calendar) -> String {
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        let yStr = y < 1000 ? String(format: "%04d", y) : "\(y)"
+        return "\(yStr)-\(m < 10 ? "0" : "")\(m)-\(d < 10 ? "0" : "")\(d)"
     }
 
     private static func weekdayMon0(fromDayKey dayKey: String, calendar cal: Calendar) -> Int? {
@@ -1841,6 +1929,18 @@ public final class RollupStore: @unchecked Sendable {
             return nil
         }
         return (cal.component(.weekday, from: date) + 5) % 7
+    }
+
+    private func withReadTransaction<T>(_ body: () -> T) -> T {
+        let began = (try? exec("BEGIN DEFERRED;")) != nil
+        defer {
+            if began {
+                if (try? exec("COMMIT;")) == nil {
+                    try? exec("ROLLBACK;")
+                }
+            }
+        }
+        return body()
     }
 
     private func exec(_ sql: String) throws {

@@ -4,7 +4,8 @@ import Foundation
 /// Never polls remote APIs or spawns processes — preserves true cache timestamps so `QuotaItem.health(at:)`
 /// accurately distinguishes live, recently reset, stale, and inactive (>48h) quota caches.
 public enum QuotaReader {
-    private static let codexTailScanBytes: UInt64 = 131_072 // 128 KB
+    private static let codexTailScanWindows: [UInt64] = [131_072, 524_288, 2_097_152] // 128 KB -> 512 KB -> 2 MB
+    private static let antigravitySubdirs = ["antigravity", "antigravity-ide", "antigravity-cli"]
 
     public static func readAll(home: URL) -> [QuotaItem] {
         var items: [QuotaItem] = []
@@ -28,7 +29,7 @@ public enum QuotaReader {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionsDir.path) else { return [] }
 
-        let candidates = recentCodexSessionFiles(in: sessionsDir, limit: 3, fileManager: fm)
+        let candidates = recentCodexSessionFiles(in: sessionsDir, limit: 5, fileManager: fm)
         for candidate in candidates {
             if let items = extractCodexRateLimits(from: candidate.url, fallbackFetchedAt: candidate.mtime) {
                 return items
@@ -107,7 +108,9 @@ public enum QuotaReader {
                     }
                     if foundInDay {
                         populatedDayDirs += 1
-                        if collected.count >= limit && populatedDayDirs >= 2 {
+                        // Scan up to 14 populated day directories so resumed multi-day sessions
+                        // stored under older creation-date folders still win by file mtime.
+                        if collected.count >= max(limit, 14) && populatedDayDirs >= 14 {
                             break outerYear
                         }
                     }
@@ -138,58 +141,73 @@ public enum QuotaReader {
         defer { try? fh.close() }
 
         let size = (try? fh.seekToEnd()) ?? 0
-        let readStart = size > codexTailScanBytes ? (size - codexTailScanBytes) : 0
-        try? fh.seek(toOffset: readStart)
-        guard let tailData = try? fh.readToEnd(), !tailData.isEmpty else { return nil }
+        guard size > 0 else { return nil }
 
-        // If seeking mid-file, skip the partial first line so we never split a multi-byte UTF-8 sequence.
-        let text: String
-        if readStart > 0, let firstNewline = tailData.firstIndex(of: 0x0A) {
-            let nextIdx = tailData.index(after: firstNewline)
-            text = String(decoding: tailData[nextIdx...], as: UTF8.self)
-        } else {
-            text = String(decoding: tailData, as: UTF8.self)
-        }
-
-        for line in text.split(separator: "\n").reversed() {
-            guard line.contains("\"rate_limits\""),
-                  let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let payload = obj["payload"] as? [String: Any],
-                  let rl = payload["rate_limits"] as? [String: Any] else { continue }
-
-            let fetchedAt = (obj["timestamp"] as? String).flatMap(LocalDateFormatting.parseISO8601) ?? fallbackFetchedAt
-
-            var out: [QuotaItem] = []
-            if let primary = rl["primary"] as? [String: Any],
-               let used = (primary["used_percent"] as? NSNumber)?.doubleValue {
-                let reset = parseTimestamp(primary["resets_at"])
-                out.append(QuotaItem(
-                    id: "codex-5h",
-                    label: "Codex 5h",
-                    sublabel: "Session window",
-                    provider: .codex,
-                    usedFraction: min(1, max(0, used / 100.0)),
-                    resetsAt: reset,
-                    fetchedAt: fetchedAt,
-                    isAvailable: true
-                ))
+        for windowBytes in codexTailScanWindows {
+            let readStart = size > windowBytes ? (size - windowBytes) : 0
+            do {
+                try fh.seek(toOffset: readStart)
+            } catch {
+                return nil
             }
-            if let secondary = rl["secondary"] as? [String: Any],
-               let used = (secondary["used_percent"] as? NSNumber)?.doubleValue {
-                let reset = parseTimestamp(secondary["resets_at"])
-                out.append(QuotaItem(
-                    id: "codex-7d",
-                    label: "Codex 7d",
-                    sublabel: "Weekly window",
-                    provider: .codex,
-                    usedFraction: min(1, max(0, used / 100.0)),
-                    resetsAt: reset,
-                    fetchedAt: fetchedAt,
-                    isAvailable: true
-                ))
+            guard let tailData = try? fh.readToEnd(), !tailData.isEmpty else { return nil }
+
+            // If seeking mid-file, skip the partial first line so we never split a multi-byte UTF-8 sequence.
+            let text: String
+            if readStart > 0 {
+                guard let firstNewline = tailData.firstIndex(of: 0x0A) else {
+                    continue // Single trailing line exceeds current window; expand tail window
+                }
+                let nextIdx = tailData.index(after: firstNewline)
+                text = String(decoding: tailData[nextIdx...], as: UTF8.self)
+            } else {
+                text = String(decoding: tailData, as: UTF8.self)
             }
-            if !out.isEmpty { return out }
+
+            for line in text.split(separator: "\n").reversed() {
+                guard line.contains("\"rate_limits\""),
+                      let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let payload = obj["payload"] as? [String: Any],
+                      let rl = payload["rate_limits"] as? [String: Any] else { continue }
+
+                let fetchedAt = (obj["timestamp"] as? String).flatMap(LocalDateFormatting.parseISO8601) ?? fallbackFetchedAt
+
+                var out: [QuotaItem] = []
+                if let primary = rl["primary"] as? [String: Any],
+                   let used = numericDouble(primary["used_percent"]) {
+                    let reset = parseTimestamp(primary["resets_at"])
+                    out.append(QuotaItem(
+                        id: "codex-5h",
+                        label: "Codex 5h",
+                        sublabel: "Session window",
+                        provider: .codex,
+                        usedFraction: min(1, max(0, used / 100.0)),
+                        resetsAt: reset,
+                        fetchedAt: fetchedAt,
+                        isAvailable: true
+                    ))
+                }
+                if let secondary = rl["secondary"] as? [String: Any],
+                   let used = numericDouble(secondary["used_percent"]) {
+                    let reset = parseTimestamp(secondary["resets_at"])
+                    out.append(QuotaItem(
+                        id: "codex-7d",
+                        label: "Codex 7d",
+                        sublabel: "Weekly window",
+                        provider: .codex,
+                        usedFraction: min(1, max(0, used / 100.0)),
+                        resetsAt: reset,
+                        fetchedAt: fetchedAt,
+                        isAvailable: true
+                    ))
+                }
+                if !out.isEmpty { return out }
+            }
+
+            if readStart == 0 {
+                break
+            }
         }
         return nil
     }
@@ -204,55 +222,62 @@ public enum QuotaReader {
         }
         candidates.append(home.appendingPathComponent(".claude.json"))
 
-        guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-              let data = try? Data(contentsOf: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let cached = json["cachedUsageUtilization"] as? [String: Any],
-              let util = cached["utilization"] as? [String: Any] else {
-            return []
-        }
-
-        // Preserve exact fetchedAtMs so QuotaItem.health(at:) honestly identifies ancient caches as .inactive
-        let fetchedAt: Date? = {
-            if let d = parseTimestamp(cached["fetchedAtMs"]) {
-                return d
+        let fm = FileManager.default
+        for url in candidates {
+            guard fm.fileExists(atPath: url.path),
+                  let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let cached = json["cachedUsageUtilization"] as? [String: Any],
+                  let util = cached["utilization"] as? [String: Any] else {
+                continue
             }
-            return (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
-        }()
 
-        var out: [QuotaItem] = []
+            // Preserve exact fetchedAtMs so QuotaItem.health(at:) honestly identifies ancient caches as .inactive
+            let fetchedAt: Date? = {
+                if let d = parseTimestamp(cached["fetchedAtMs"]) {
+                    return d
+                }
+                return (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            }()
 
-        if let five = util["five_hour"] as? [String: Any] {
-            let pct = (five["utilization"] as? NSNumber)?.doubleValue ?? 0
-            let reset = parseTimestamp(five["resets_at"])
-            out.append(QuotaItem(
-                id: "claude-5h",
-                label: "Claude 5h",
-                sublabel: "Session window",
-                provider: .claude,
-                usedFraction: min(1, max(0, pct / 100.0)),
-                resetsAt: reset,
-                fetchedAt: fetchedAt,
-                isAvailable: true
-            ))
+            var out: [QuotaItem] = []
+
+            if let five = util["five_hour"] as? [String: Any],
+               let pct = numericDouble(five["utilization"]) {
+                let reset = parseTimestamp(five["resets_at"])
+                out.append(QuotaItem(
+                    id: "claude-5h",
+                    label: "Claude 5h",
+                    sublabel: "Session window",
+                    provider: .claude,
+                    usedFraction: min(1, max(0, pct / 100.0)),
+                    resetsAt: reset,
+                    fetchedAt: fetchedAt,
+                    isAvailable: true
+                ))
+            }
+
+            if let seven = util["seven_day"] as? [String: Any],
+               let pct = numericDouble(seven["utilization"]) {
+                let reset = parseTimestamp(seven["resets_at"])
+                out.append(QuotaItem(
+                    id: "claude-7d",
+                    label: "Claude 7d",
+                    sublabel: "Weekly window",
+                    provider: .claude,
+                    usedFraction: min(1, max(0, pct / 100.0)),
+                    resetsAt: reset,
+                    fetchedAt: fetchedAt,
+                    isAvailable: true
+                ))
+            }
+
+            if !out.isEmpty {
+                return out
+            }
         }
 
-        if let seven = util["seven_day"] as? [String: Any] {
-            let pct = (seven["utilization"] as? NSNumber)?.doubleValue ?? 0
-            let reset = parseTimestamp(seven["resets_at"])
-            out.append(QuotaItem(
-                id: "claude-7d",
-                label: "Claude 7d",
-                sublabel: "Weekly window",
-                provider: .claude,
-                usedFraction: min(1, max(0, pct / 100.0)),
-                resetsAt: reset,
-                fetchedAt: fetchedAt,
-                isAvailable: true
-            ))
-        }
-
-        return out
+        return []
     }
 
     public static func readAntigravityQuotas(home: URL, now: Date = Date()) -> [QuotaItem] {
@@ -280,12 +305,14 @@ public enum QuotaReader {
             }
         }
 
-        // 1. Standard single-profile directory
-        appendCaches(
-            in: home.appendingPathComponent(".gemini/antigravity", isDirectory: true),
-            fallbackId: "agy-default",
-            fallbackLabel: "Antigravity"
-        )
+        // 1. Standard single-profile directories (antigravity, antigravity-ide, antigravity-cli)
+        for sub in antigravitySubdirs {
+            appendCaches(
+                in: home.appendingPathComponent(".gemini/\(sub)", isDirectory: true),
+                fallbackId: "agy-default",
+                fallbackLabel: "Antigravity"
+            )
+        }
 
         // 2. Multi-profile root & sorted Profile* directories
         let profilesDir = home.appendingPathComponent("AntigravityProfiles", isDirectory: true)
@@ -300,11 +327,13 @@ public enum QuotaReader {
                 let fid = "agy-\(pname.lowercased())"
                 let flabel = "Antigravity · \(pname)"
                 appendCaches(in: prof, fallbackId: fid, fallbackLabel: flabel)
-                appendCaches(
-                    in: prof.appendingPathComponent("home/.gemini/antigravity", isDirectory: true),
-                    fallbackId: fid,
-                    fallbackLabel: flabel
-                )
+                for sub in antigravitySubdirs {
+                    appendCaches(
+                        in: prof.appendingPathComponent("home/.gemini/\(sub)", isDirectory: true),
+                        fallbackId: fid,
+                        fallbackLabel: flabel
+                    )
+                }
             }
         }
 
@@ -328,16 +357,21 @@ public enum QuotaReader {
             }()
 
             // In .quota_cache*.json, g5_pct / gw_pct / c5_pct / cw_pct represent REMAINING percent (100 = full remaining)
-            let hasGemini = json["g5_pct"] != nil || json["gw_pct"] != nil
-            let hasClaude = json["c5_pct"] != nil || json["cw_pct"] != nil
+            let g5Opt = numericDouble(json["g5_pct"])
+            let gwOpt = numericDouble(json["gw_pct"])
+            let c5Opt = numericDouble(json["c5_pct"])
+            let cwOpt = numericDouble(json["cw_pct"])
 
-            let g5Rem = (json["g5_pct"] as? NSNumber)?.doubleValue ?? 100
-            let gwRem = (json["gw_pct"] as? NSNumber)?.doubleValue ?? 100
+            let hasGemini = g5Opt != nil || gwOpt != nil
+            let hasClaude = c5Opt != nil || cwOpt != nil
+
+            let g5Rem = g5Opt ?? 100
+            let gwRem = gwOpt ?? 100
             let g5Reset = parseTimestamp(json["g5_reset"]) ?? parseTimestamp(json["g5_time"])
             let gwReset = parseTimestamp(json["gw_reset"]) ?? parseTimestamp(json["gw_time"])
 
-            let c5Rem = (json["c5_pct"] as? NSNumber)?.doubleValue ?? 100
-            let cwRem = (json["cw_pct"] as? NSNumber)?.doubleValue ?? 100
+            let c5Rem = c5Opt ?? 100
+            let cwRem = cwOpt ?? 100
             let c5Reset = parseTimestamp(json["c5_reset"]) ?? parseTimestamp(json["c5_time"])
             let cwReset = parseTimestamp(json["cw_reset"]) ?? parseTimestamp(json["cw_time"])
 
@@ -470,9 +504,16 @@ public enum QuotaReader {
         return out
     }
 
+    private static func numericDouble(_ value: Any?) -> Double? {
+        guard let num = value as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let d = num.doubleValue
+        return d.isFinite ? d : nil
+    }
+
     private static func parseTimestamp(_ value: Any?) -> Date? {
         guard let value, !(value is NSNull) else { return nil }
-        if let num = (value as? NSNumber)?.doubleValue {
+        if let num = numericDouble(value) {
             if num > 1_000_000_000_000 {
                 return Date(timeIntervalSince1970: num / 1000.0)
             }
@@ -487,7 +528,7 @@ public enum QuotaReader {
             if let iso = LocalDateFormatting.parseISO8601(trimmed) {
                 return iso
             }
-            if let num = Double(trimmed) {
+            if let num = Double(trimmed), num.isFinite {
                 if num > 1_000_000_000_000 {
                     return Date(timeIntervalSince1970: num / 1000.0)
                 }

@@ -281,15 +281,17 @@ public struct Coral3DHeatmapView: View {
     @State private var isHoveringHUD = false
     @State private var morphSettleTask: Task<Void, Never>?
     @State private var orbitSettleTask: Task<Void, Never>?
+    @State private var orbitWatchdogTask: Task<Void, Never>?
     @State private var spendPulseStart: Date?
     @State private var spendPulseTask: Task<Void, Never>?
     @State private var activeSpendPulseIntensity: Double = 0.65
     @State private var activeSpendPulseColor: Color?
     @State private var orbitRig = HeatmapOrbitRig()
+    @State private var cameraSnapRevision: Int = 0
     @State private var hoveredCellKey: String?
-    @State private var focusedCellIndex: Int?
+    @State private var focusedCellKey: String?
     @State private var canvasSize: CGSize = .zero
-    @State private var cachedCells: [GridCell]
+    @State private var cellCache = CellCache()
 
     public init(
         days: [DayActivity],
@@ -320,7 +322,35 @@ public struct Coral3DHeatmapView: View {
         let initialMorph = is3D ? 1.0 : 0.0
         self._morphFrom = State(initialValue: initialMorph)
         self._morphTo = State(initialValue: initialMorph)
-        self._cachedCells = State(initialValue: Self.buildCells(days: days, weekCount: clampedWeeks, metric: metric))
+    }
+
+    @MainActor
+    private final class CellCache {
+        private var lastDays: [DayActivity]?
+        private var lastWeekCount: Int = -1
+        private var lastMetric: HeatmapMetric?
+        private(set) var cells: [GridCell] = []
+
+        func resolve(
+            days: [DayActivity],
+            weekCount: Int,
+            metric: HeatmapMetric,
+            builder: ([DayActivity], Int, HeatmapMetric) -> [GridCell]
+        ) -> [GridCell] {
+            if lastWeekCount == weekCount, lastMetric == metric, lastDays == days {
+                return cells
+            }
+            let built = builder(days, weekCount, metric)
+            lastDays = days
+            lastWeekCount = weekCount
+            lastMetric = metric
+            cells = built
+            return built
+        }
+    }
+
+    private var resolvedCells: [GridCell] {
+        cellCache.resolve(days: days, weekCount: weekCount, metric: metric, builder: Self.buildCells)
     }
 
     private struct GridCell: Identifiable, Equatable {
@@ -437,6 +467,7 @@ public struct Coral3DHeatmapView: View {
     }
 
     private func morphProgress(at now: Date) -> Double {
+        guard isMorphing else { return morphTo }
         let elapsed = now.timeIntervalSince(morphStart)
         if elapsed >= morphDuration {
             return morphTo
@@ -464,24 +495,25 @@ public struct Coral3DHeatmapView: View {
     }
 
     private var accessibilitySummary: String {
-        let activeCount = cachedCells.filter { $0.tier > 0 }.count
+        let activeCount = resolvedCells.filter { $0.tier > 0 }.count
         let modeText = is3D ? "3D isometric view" : "2D calendar view"
         return "\(modeText), \(weekCount) weeks, \(activeCount) active days"
     }
 
     public var body: some View {
-        let cells = cachedCells
+        let cells = resolvedCells
         let maxDiag = Double(max(1, (weekCount - 1) + 6))
         let tiers = CoralPalette.tiers(for: colorScheme)
         let shadowColor = CoralPalette.shadowTint(for: colorScheme)
         let isDark = colorScheme == .dark
         let highContrast = colorSchemeContrast == .increased
-        let focusedKey = focusedCellIndex.flatMap { cells.indices.contains($0) ? cells[$0].id : nil }
+        let focusedKey = focusedCellKey.flatMap { key in cells.contains(where: { $0.id == key }) ? key : nil }
         let activeHoverID = hoveredCellKey ?? focusedKey
         let isPulsingSpend = spendPulseStart != nil
         let needsLoop = isMorphing || isOrbitAnimating || isPulsingSpend
         let pulseDuration: Double = reduceMotion ? 0.6 : 1.15
         let pulseTint = activeSpendPulseColor ?? CoralPalette.primaryAccent(for: colorScheme)
+        let _ = cameraSnapRevision
 
         ZStack(alignment: .topLeading) {
             TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: !needsLoop)) { timeline in
@@ -966,6 +998,7 @@ public struct Coral3DHeatmapView: View {
                     HeatmapOrbitEventCatcher(
                         allowVerticalTwoFingerOrbit: compact,
                         is3DActive: is3D,
+                        isCameraModified: isCameraModified,
                         onHoverMove: { pt in
                             if !isHoveringHeatmap {
                                 isHoveringHeatmap = true
@@ -1033,6 +1066,7 @@ public struct Coral3DHeatmapView: View {
                             orbitRig.applyDelta(dx: dx, dy: dy)
                             syncCameraHUDState()
                             startOrbitLoopIfNeeded()
+                            armOrbitWatchdog()
                         },
                         onPanDelta: { dx, dy in
                             guard is3D, orbitRig.targetZoom > 1.01 else { return false }
@@ -1041,6 +1075,7 @@ public struct Coral3DHeatmapView: View {
                             orbitRig.applyPan(dx: dx, dy: dy, canvasSize: canvasSize)
                             syncCameraHUDState()
                             startOrbitLoopIfNeeded()
+                            armOrbitWatchdog()
                             return true
                         },
                         onZoomFactor: { factor, anchor in
@@ -1050,6 +1085,7 @@ public struct Coral3DHeatmapView: View {
                             orbitRig.applyZoom(factor: factor, anchor: anchor, canvasSize: canvasSize, continuous: true)
                             syncCameraHUDState()
                             startOrbitLoopIfNeeded()
+                            armOrbitWatchdog()
                         },
                         onSmartMagnify: { anchor in
                             guard is3D else { return }
@@ -1083,8 +1119,8 @@ public struct Coral3DHeatmapView: View {
         .focused($isHeatmapFocused)
         .focusEffectDisabled()
         .onChange(of: isHeatmapFocused) { _, focused in
-            if !focused && focusedCellIndex != nil {
-                focusedCellIndex = nil
+            if !focused && focusedCellKey != nil {
+                focusedCellKey = nil
                 if hoveredCellKey == nil {
                     onHoverDay(nil)
                 }
@@ -1103,10 +1139,10 @@ public struct Coral3DHeatmapView: View {
                 spendPulseStart = nil
             }
         }
-        .onKeyPress(.leftArrow) { stepFocusedDay(by: -1); return .handled }
-        .onKeyPress(.rightArrow) { stepFocusedDay(by: 1); return .handled }
-        .onKeyPress(.upArrow) { stepFocusedDay(by: -7); return .handled }
-        .onKeyPress(.downArrow) { stepFocusedDay(by: 7); return .handled }
+        .onKeyPress(.leftArrow) { stepFocusedDay(by: -7); return .handled }
+        .onKeyPress(.rightArrow) { stepFocusedDay(by: 7); return .handled }
+        .onKeyPress(.upArrow) { stepFocusedDay(by: -1); return .handled }
+        .onKeyPress(.downArrow) { stepFocusedDay(by: 1); return .handled }
         .onKeyPress(.return) { activateFocusedDay(); return .handled }
         .onKeyPress(.space) { activateFocusedDay(); return .handled }
         .onKeyPress(characters: CharacterSet(charactersIn: "+=")) { _ in
@@ -1125,19 +1161,27 @@ public struct Coral3DHeatmapView: View {
             return .handled
         }
         .onChange(of: days) { _, newDays in
-            rebuildCache(days: newDays, weekCount: weekCount, metric: metric)
+            syncSelectionAfterDataChange(days: newDays, weekCount: weekCount, metric: metric)
         }
         .onChange(of: weekCount) { _, newWeeks in
             clearHoverState()
-            rebuildCache(days: days, weekCount: newWeeks, metric: metric)
+            syncSelectionAfterDataChange(days: days, weekCount: newWeeks, metric: metric)
         }
         .onChange(of: metric) { _, newMetric in
-            rebuildCache(days: days, weekCount: weekCount, metric: newMetric)
+            syncSelectionAfterDataChange(days: days, weekCount: weekCount, metric: newMetric)
         }
         .onChange(of: is3D) { _, newValue in
             clearHoverState()
-            if !newValue && isCameraModified {
-                resetOrbitToOrigin(silent: true)
+            if !newValue {
+                orbitWatchdogTask?.cancel()
+                if isCameraModified {
+                    resetOrbitToOrigin(silent: true)
+                } else if isOrbitAnimating || orbitRig.isInteracting {
+                    orbitSettleTask?.cancel()
+                    orbitRig.snapToRest()
+                    isOrbitAnimating = false
+                    cameraSnapRevision &+= 1
+                }
             }
             SoundEngine.shared.play(newValue ? .morph3D : .morph2D)
             let now = Date()
@@ -1157,11 +1201,12 @@ public struct Coral3DHeatmapView: View {
         .onDisappear {
             morphSettleTask?.cancel()
             orbitSettleTask?.cancel()
+            orbitWatchdogTask?.cancel()
             spendPulseTask?.cancel()
             isMorphing = false
             isOrbitAnimating = false
             spendPulseStart = nil
-            focusedCellIndex = nil
+            focusedCellKey = nil
             isCameraModified = false
             zoomPercent = 100
             isHoveringHeatmap = false
@@ -1300,6 +1345,17 @@ public struct Coral3DHeatmapView: View {
         }
     }
 
+    private func armOrbitWatchdog() {
+        orbitWatchdogTask?.cancel()
+        orbitWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            if orbitRig.isInteracting {
+                settleStickyOrbit()
+            }
+        }
+    }
+
     private func stepZoom(inward: Bool) {
         SoundEngine.shared.play(.hoverTick)
         applyZoomStep(targetFactor: inward ? 1.28 : (1.0 / 1.28), anchor: nil)
@@ -1309,11 +1365,20 @@ public struct Coral3DHeatmapView: View {
         clearHoverState()
         orbitRig.applyZoom(factor: targetFactor, anchor: anchor, canvasSize: canvasSize, continuous: false)
         syncCameraHUDState()
+        if reduceMotion {
+            orbitWatchdogTask?.cancel()
+            orbitSettleTask?.cancel()
+            orbitRig.snapToTarget()
+            isOrbitAnimating = false
+            cameraSnapRevision &+= 1
+            return
+        }
         startOrbitLoopIfNeeded()
         settleStickyOrbit()
     }
 
     private func settleStickyOrbit() {
+        orbitWatchdogTask?.cancel()
         orbitRig.finishInteraction()
         syncCameraHUDState()
         guard isOrbitAnimating else { return }
@@ -1334,12 +1399,19 @@ public struct Coral3DHeatmapView: View {
             SoundEngine.shared.play(.click)
         }
         clearHoverState()
+        orbitWatchdogTask?.cancel()
+        orbitSettleTask?.cancel()
         isCameraModified = false
         zoomPercent = 100
+        if reduceMotion {
+            orbitRig.snapToRest()
+            isOrbitAnimating = false
+            cameraSnapRevision &+= 1
+            return
+        }
         orbitRig.resetToOrigin()
         orbitRig.resetTiming()
         isOrbitAnimating = true
-        orbitSettleTask?.cancel()
         orbitSettleTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
@@ -1350,14 +1422,25 @@ public struct Coral3DHeatmapView: View {
         }
     }
 
-    private func rebuildCache(days: [DayActivity], weekCount: Int, metric: HeatmapMetric) {
-        let updated = Self.buildCells(days: days, weekCount: weekCount, metric: metric)
-        cachedCells = updated
+    private func syncSelectionAfterDataChange(days: [DayActivity], weekCount: Int, metric: HeatmapMetric) {
+        let updated = cellCache.resolve(days: days, weekCount: weekCount, metric: metric, builder: Self.buildCells)
         if let hoveredKey = hoveredCellKey {
             if let refreshed = updated.first(where: { $0.id == hoveredKey }) {
                 onHoverDay(refreshed.activity)
             } else {
                 clearHoverState()
+            }
+        }
+        if let focusedKey = focusedCellKey {
+            if let refreshed = updated.first(where: { $0.id == focusedKey }) {
+                if hoveredCellKey == nil {
+                    onHoverDay(refreshed.activity)
+                }
+            } else {
+                focusedCellKey = nil
+                if hoveredCellKey == nil {
+                    onHoverDay(nil)
+                }
             }
         }
     }
@@ -1370,27 +1453,27 @@ public struct Coral3DHeatmapView: View {
     }
 
     private func stepFocusedDay(by delta: Int) {
-        guard !cachedCells.isEmpty else { return }
-        let chronological = cachedCells.sorted { ($0.week * 7 + $0.dayOfWeek) < ($1.week * 7 + $1.dayOfWeek) }
+        let cells = resolvedCells
+        guard !cells.isEmpty else { return }
+        let chronological = cells.sorted { ($0.week * 7 + $0.dayOfWeek) < ($1.week * 7 + $1.dayOfWeek) }
         let currentChronIdx: Int
-        if let idx = focusedCellIndex, cachedCells.indices.contains(idx) {
-            let currentID = cachedCells[idx].id
-            currentChronIdx = chronological.firstIndex(where: { $0.id == currentID }) ?? (chronological.count - 1)
+        if let key = focusedCellKey,
+           let existingIdx = chronological.firstIndex(where: { $0.id == key }) {
+            currentChronIdx = existingIdx
         } else {
             currentChronIdx = chronological.count - 1
         }
         let nextChronIdx = max(0, min(chronological.count - 1, currentChronIdx + delta))
-        let targetID = chronological[nextChronIdx].id
-        if let painterIdx = cachedCells.firstIndex(where: { $0.id == targetID }) {
-            focusedCellIndex = painterIdx
-            onHoverDay(cachedCells[painterIdx].activity)
-        }
+        let target = chronological[nextChronIdx]
+        focusedCellKey = target.id
+        onHoverDay(target.activity)
     }
 
     private func activateFocusedDay() {
-        guard let idx = focusedCellIndex, cachedCells.indices.contains(idx) else { return }
+        guard let key = focusedCellKey,
+              let cell = resolvedCells.first(where: { $0.id == key }) else { return }
         SoundEngine.shared.play(.click)
-        onSelectDay(cachedCells[idx].activity)
+        onSelectDay(cell.activity)
     }
 
     /// Reverse depth-order exact rotated & zoomed 3D prism hit test across all 360° camera angles.
@@ -1792,6 +1875,7 @@ private struct CameraHUDButton<Label: View>: View {
 private struct HeatmapOrbitEventCatcher: NSViewRepresentable {
     let allowVerticalTwoFingerOrbit: Bool
     let is3DActive: Bool
+    let isCameraModified: Bool
     let onHoverMove: (CGPoint) -> Void
     let onHoverExit: (Bool) -> Void
     let onClick: (CGPoint) -> Void
@@ -1821,6 +1905,7 @@ private struct HeatmapOrbitEventCatcher: NSViewRepresentable {
         view.coordinator = context.coordinator
         view.allowVerticalTwoFingerOrbit = allowVerticalTwoFingerOrbit
         view.is3DActive = is3DActive
+        view.isCameraModified = isCameraModified
         return view
     }
 
@@ -1836,6 +1921,7 @@ private struct HeatmapOrbitEventCatcher: NSViewRepresentable {
         context.coordinator.onOrbitEnd = onOrbitEnd
         nsView.allowVerticalTwoFingerOrbit = allowVerticalTwoFingerOrbit
         nsView.is3DActive = is3DActive
+        nsView.isCameraModified = isCameraModified
     }
 
     static func dismantleNSView(_ nsView: OrbitInteractionNSView, coordinator: Coordinator) {
@@ -1881,13 +1967,23 @@ private struct HeatmapOrbitEventCatcher: NSViewRepresentable {
 private final class OrbitInteractionNSView: NSView {
     weak var coordinator: HeatmapOrbitEventCatcher.Coordinator?
     var allowVerticalTwoFingerOrbit: Bool = true
-    var is3DActive: Bool = true
+    var is3DActive: Bool = true {
+        didSet {
+            if oldValue && !is3DActive {
+                resetGestureTracking()
+            }
+        }
+    }
+    var isCameraModified: Bool = false
 
     private var trackingArea: NSTrackingArea?
     private nonisolated(unsafe) var localGestureMonitor: Any?
     private var lastHandledMagnifyTimestamp: TimeInterval = -1
     private var isTwoFingerOrbiting = false
+    private var isMagnifying = false
+    private var isModifierZooming = false
     private var wheelReleaseTask: Task<Void, Never>?
+    private var pendingClickTask: Task<Void, Never>?
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -1900,9 +1996,18 @@ private final class OrbitInteractionNSView: NSView {
         }
     }
 
-    func teardownMonitors() {
+    private func resetGestureTracking() {
+        isTwoFingerOrbiting = false
+        isMagnifying = false
+        isModifierZooming = false
         wheelReleaseTask?.cancel()
         wheelReleaseTask = nil
+        pendingClickTask?.cancel()
+        pendingClickTask = nil
+    }
+
+    func teardownMonitors() {
+        resetGestureTracking()
         if let monitor = localGestureMonitor {
             NSEvent.removeMonitor(monitor)
             localGestureMonitor = nil
@@ -1930,6 +2035,14 @@ private final class OrbitInteractionNSView: NSView {
     }
 
     private func interceptGestureEvent(_ event: NSEvent) -> NSEvent? {
+        if isMagnifying && event.type == .magnify && (event.phase == .ended || event.phase == .cancelled) {
+            isMagnifying = false
+            lastHandledMagnifyTimestamp = event.timestamp
+            wheelReleaseTask?.cancel()
+            coordinator?.onOrbitEnd()
+            return event
+        }
+
         guard is3DActive,
               let win = window,
               win.isVisible,
@@ -2020,6 +2133,7 @@ private final class OrbitInteractionNSView: NSView {
 
         let phase = event.phase
         if phase == .ended || phase == .cancelled {
+            isMagnifying = false
             wheelReleaseTask?.cancel()
             coordinator?.onOrbitEnd()
             return
@@ -2027,6 +2141,9 @@ private final class OrbitInteractionNSView: NSView {
 
         let delta = Double(event.magnification)
         if abs(delta) > 0.0001 {
+            if phase == .began || phase == .changed {
+                isMagnifying = true
+            }
             // Exponential magnification is perfectly symmetric (pinch out +d then in -d returns to exact 1.0x)
             let factor = max(0.5, min(2.0, exp(delta * 1.45)))
             wheelReleaseTask?.cancel()
@@ -2057,22 +2174,34 @@ private final class OrbitInteractionNSView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard is3DActive else {
+            resetGestureTracking()
             super.scrollWheel(with: event)
             return
         }
 
+        let phase = event.phase
         let isZoomModifier = !event.modifierFlags.intersection([.command, .option]).isEmpty
         // Physical mouse wheels (stepped OR smooth-scroll drivers like Logi Options+ / Mos) have no touch phase;
         // rolling the mouse wheel over the 3D heatmap zooms directly (no modifier key needed!), while drag orbits.
-        let isMouseWheel = !event.hasPreciseScrollingDeltas || (event.phase == [] && event.momentumPhase == [])
+        let isMouseWheel = !event.hasPreciseScrollingDeltas || (phase == [] && event.momentumPhase == [])
+
+        if isModifierZooming && (phase == .ended || phase == .cancelled) {
+            isModifierZooming = false
+            wheelReleaseTask?.cancel()
+            coordinator?.onOrbitEnd()
+            return
+        }
 
         if isZoomModifier || isMouseWheel {
             if event.momentumPhase != [] { return }
-            let phase = event.phase
             if phase == .ended || phase == .cancelled {
+                isModifierZooming = false
                 wheelReleaseTask?.cancel()
                 coordinator?.onOrbitEnd()
                 return
+            }
+            if phase == .began || phase == .changed {
+                isModifierZooming = true
             }
             let rawY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 14.0)
             // Physical scroll UP (wheel forward / fingers pushed up) always zooms IN
@@ -2089,26 +2218,40 @@ private final class OrbitInteractionNSView: NSView {
             return
         }
 
+        if isModifierZooming {
+            isModifierZooming = false
+            wheelReleaseTask?.cancel()
+            coordinator?.onOrbitEnd()
+        }
+
         if event.momentumPhase != [] {
             return
         }
 
-        let phase = event.phase
         let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : (event.scrollingDeltaX * 8.0)
         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 8.0)
+
+        if phase == .ended || phase == .cancelled {
+            if isTwoFingerOrbiting {
+                isTwoFingerOrbiting = false
+                wheelReleaseTask?.cancel()
+                coordinator?.onOrbitEnd()
+                return
+            }
+            if !allowVerticalTwoFingerOrbit {
+                super.scrollWheel(with: event)
+                return
+            }
+            wheelReleaseTask?.cancel()
+            coordinator?.onOrbitEnd()
+            return
+        }
 
         if !allowVerticalTwoFingerOrbit && !isTwoFingerOrbiting {
             if abs(dx) < abs(dy) * 0.75 {
                 super.scrollWheel(with: event)
                 return
             }
-        }
-
-        if phase == .ended || phase == .cancelled {
-            isTwoFingerOrbiting = false
-            wheelReleaseTask?.cancel()
-            coordinator?.onOrbitEnd()
-            return
         }
 
         if phase == .began || phase == .changed {
@@ -2138,6 +2281,9 @@ private final class OrbitInteractionNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
 
+        pendingClickTask?.cancel()
+        pendingClickTask = nil
+
         // Double-click resets a rotated or zoomed 3D map cleanly back to default angle & 100%
         if event.clickCount == 2, coordinator?.onDoubleClick() == true {
             return
@@ -2145,6 +2291,7 @@ private final class OrbitInteractionNSView: NSView {
 
         let startPt = convert(event.locationInWindow, from: nil)
         var lastPt = startPt
+        var movedBeyondClickSlop = false
         var dragged = false
         var endedOrbit = false
         var didPushClosedHand = false
@@ -2170,15 +2317,28 @@ private final class OrbitInteractionNSView: NSView {
                 if dragged {
                     endedOrbit = true
                     self.coordinator?.onOrbitEnd()
-                } else {
-                    self.coordinator?.onClick(pt)
+                } else if !movedBeyondClickSlop && hypot(pt.x - startPt.x, pt.y - startPt.y) < 4.0 {
+                    if self.is3DActive && self.isCameraModified {
+                        let delay = min(0.35, max(0.18, NSEvent.doubleClickInterval))
+                        self.pendingClickTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .seconds(delay))
+                            guard !Task.isCancelled else { return }
+                            self?.pendingClickTask = nil
+                            self?.coordinator?.onClick(pt)
+                        }
+                    } else {
+                        self.coordinator?.onClick(pt)
+                    }
                 }
                 return
             }
 
+            if !movedBeyondClickSlop && hypot(pt.x - startPt.x, pt.y - startPt.y) >= 4.0 {
+                movedBeyondClickSlop = true
+            }
             guard self.is3DActive else { return }
             if !dragged {
-                if hypot(pt.x - startPt.x, pt.y - startPt.y) >= 4.0 {
+                if movedBeyondClickSlop {
                     dragged = true
                     NSCursor.closedHand.push()
                     didPushClosedHand = true

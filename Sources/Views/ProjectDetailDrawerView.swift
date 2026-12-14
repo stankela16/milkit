@@ -29,13 +29,20 @@ public struct ProjectDetailDrawerView: View {
         self.onClose = onClose
     }
 
+    private var activeDetail: ProjectDetailBreakdown? {
+        guard let detail, detail.project == projectName else { return nil }
+        return detail
+    }
+
     public var body: some View {
+        let currentDetail = activeDetail
+
         VStack(alignment: .leading, spacing: 12) {
             headerRow
 
             Divider()
 
-            if isLoading && detail == nil {
+            if isLoading && currentDetail == nil {
                 HStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.small)
@@ -44,7 +51,7 @@ public struct ProjectDetailDrawerView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, minHeight: 120, alignment: .center)
-            } else if let detail {
+            } else if let detail = currentDetail {
                 statPillsRow(detail)
 
                 HStack(alignment: .top, spacing: 16) {
@@ -77,6 +84,11 @@ public struct ProjectDetailDrawerView: View {
             onClose()
             return .handled
         }
+        .onChange(of: projectName) { _, _ in
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            didCopy = false
+        }
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
@@ -105,14 +117,14 @@ public struct ProjectDetailDrawerView: View {
                         .padding(.vertical, 4)
                         .background(Color.primary.opacity(0.07), in: Capsule())
 
-                    if isLoading && detail != nil {
+                    if isLoading && activeDetail != nil {
                         ProgressView()
                             .controlSize(.mini)
                     }
                 }
 
                 HStack(spacing: 8) {
-                    if let lastDay = detail?.lastActiveDay {
+                    if let lastDay = activeDetail?.lastActiveDay {
                         Text("Last active \(AnalyticsFormat.shortDayKey(lastDay)) (\(AnalyticsFormat.relativeDayLabel(lastDay)))")
                             .font(AppTypography.monoCaption(10.5))
                             .foregroundStyle(.secondary)
@@ -122,7 +134,7 @@ public struct ProjectDetailDrawerView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if let detail {
+                    if let detail = activeDetail {
                         providerSplitPills(detail)
                     }
                 }
@@ -130,7 +142,7 @@ public struct ProjectDetailDrawerView: View {
 
             Spacer(minLength: 8)
 
-            if let detail {
+            if let detail = activeDetail {
                 Button {
                     copySummary(detail)
                 } label: {
@@ -635,6 +647,7 @@ private struct ProjectHourlyStripChart: View {
                 }
             }
             .onDisappear { hoveredHour = nil }
+            .onChange(of: hourlyCosts) { _, _ in hoveredHour = nil }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("24-hour project activity strip")

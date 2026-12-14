@@ -42,17 +42,25 @@ public struct DesktopWidgetView: View {
 
     private var snap: UsageSnapshot { state.widgetSnapshot }
 
-    /// Explicit future quota reset dates so `TimelineView(.explicit)` flips expired quotas cleanly at 0% idle CPU.
+    /// Explicit future quota reset & health-threshold dates so `TimelineView(.explicit)` transitions cleanly at 0% idle CPU.
     private var quotaWakeDates: [Date] {
         let now = Date()
         var dates: [Date] = []
-        dates.reserveCapacity(snap.quotas.count * 2)
+        dates.reserveCapacity(snap.quotas.count * 5)
         for q in snap.quotas {
             if let r = q.resetsAt, r > now {
                 dates.append(r.addingTimeInterval(1))
             }
             if let sr = q.secondaryResetsAt, sr > now {
                 dates.append(sr.addingTimeInterval(1))
+            }
+            if let fetched = q.fetchedAt {
+                for offset in [3_601.0, 172_801.0, 604_801.0] {
+                    let wake = fetched.addingTimeInterval(offset)
+                    if wake > now {
+                        dates.append(wake)
+                    }
+                }
             }
         }
         return dates.sorted()
@@ -68,7 +76,7 @@ public struct DesktopWidgetView: View {
     }
 
     private var activeBurstColor: Color {
-        providerAccent(for: burstProvider ?? state.lastSpendDelta?.topProvider)
+        providerAccent(for: burstProvider ?? state.activeSpendReaction?.topProvider)
     }
 
     private var activeStatusProvider: ProviderKind? {
@@ -107,14 +115,14 @@ public struct DesktopWidgetView: View {
                         metric: state.heatmapMetric,
                         is3D: state.widgetIs3D,
                         compact: true,
-                        spendPulseID: state.spendEventID,
-                        spendPulseIntensity: state.lastSpendDelta?.intensity ?? 0,
-                        spendPulseColor: providerAccent(for: state.lastSpendDelta?.topProvider ?? burstProvider),
+                        spendPulseID: state.activeSpendReaction?.id,
+                        spendPulseIntensity: state.activeSpendReaction?.intensity ?? 0,
+                        spendPulseColor: providerAccent(for: state.activeSpendReaction?.topProvider ?? burstProvider),
                         onHoverDay: { day in hoveredDay = day },
                         onSelectDay: { day in state.openDashboard(focusing: day) }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .topLeading) {
+                    .overlay(alignment: .topTrailing) {
                         if isShowingSpendBurst {
                             spendDeltaPill(isCompact: isCompact)
                                 .padding(.top, 4)
@@ -186,9 +194,13 @@ public struct DesktopWidgetView: View {
             maxHeight: .infinity
         )
         .contentShape(Rectangle())
-        .onChange(of: state.spendEventID) { _, _ in
+        .onChange(of: state.lastSpendDelta?.id) { _, _ in
             guard let delta = state.lastSpendDelta else { return }
             triggerSpendReaction(delta)
+        }
+        .onChange(of: state.lastSpendPreview?.id) { _, _ in
+            guard let preview = state.lastSpendPreview else { return }
+            triggerSpendReaction(preview)
         }
         .onHover { hovering in
             withAnimation(reduceMotion ? .none : .easeOut(duration: 0.16)) {
@@ -205,6 +217,14 @@ public struct DesktopWidgetView: View {
             heroPopTask?.cancel()
             rimPulseTask?.cancel()
             motesStopTask?.cancel()
+            isShowingSpendBurst = false
+            burstUSD = 0
+            burstTokens = 0
+            burstTurns = 0
+            burstSessions = 0
+            burstProvider = nil
+            burstProject = nil
+            burstIntensity = 0
             motesStartDate = nil
             rimPulseOpacity = 0
             heroGlowOpacity = 0
@@ -401,7 +421,7 @@ public struct DesktopWidgetView: View {
             x: 0,
             y: 2
         )
-        .scaleEffect(burstBounceActive && !reduceMotion ? 1.07 : 1.0, anchor: .leading)
+        .scaleEffect(burstBounceActive && !reduceMotion ? 1.07 : 1.0, anchor: .trailing)
     }
 
     private var burstNumericTransitionValue: Double {
@@ -722,7 +742,7 @@ public struct DesktopWidgetView: View {
                 Spacer(minLength: 0)
             } else {
                 TimelineView(.explicit(quotaWakeDates)) { timeline in
-                    compactQuotaStrip(at: timeline.date, isCompact: isCompact)
+                    compactQuotaStrip(at: max(timeline.date, Date()), isCompact: isCompact)
                 }
                 Spacer(minLength: 4)
                 Text("\(state.widgetWeeks)w")

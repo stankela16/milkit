@@ -23,7 +23,7 @@ public struct VelocityCurveView: View {
     private var activeDayCount: Int { days.filter { $0.totalTokens > 0 }.count }
 
     private var cacheHitRatio: Int {
-        let totalIn = days.reduce(Int64(0)) { $0 + $1.inputTokens + $1.cacheReadTokens }
+        let totalIn = days.reduce(Int64(0)) { $0 + $1.inputTokens + $1.cacheReadTokens + $1.cacheCreateTokens }
         let totalCR = days.reduce(Int64(0)) { $0 + $1.cacheReadTokens }
         guard totalIn > 0 else { return 0 }
         return Int((Double(totalCR) / Double(totalIn) * 100.0).rounded())

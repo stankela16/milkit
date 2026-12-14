@@ -19,6 +19,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var settingsWindow: NSWindow?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    nonisolated(unsafe) private var windowCloseObserver: NSObjectProtocol?
+
+    deinit {
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+        }
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // Avoid spawning live UI panel or FSEvents ingestion when hosted by XCTest
@@ -157,6 +164,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        panelController?.flushFrameSave()
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
+        }
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
@@ -172,6 +184,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            return false
+        }
         let hasOpenStandardWindow = [dashboardWindow, settingsWindow]
             .compactMap { $0 }
             .contains { $0.isVisible && !$0.isMiniaturized }
@@ -206,7 +221,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self.dashboardWindow = win
             win.makeKeyAndOrderFront(nil)
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     public func summonSettings() {
@@ -231,26 +246,44 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self.settingsWindow = win
             win.makeKeyAndOrderFront(nil)
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func observeNormalWindowLifecycle() {
-        NotificationCenter.default.addObserver(
+        if let existing = windowCloseObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        windowCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
             let closingWindow = notification.object as? NSWindow
             Task { @MainActor [weak self] in
-                self?.updateDockPolicyIfNeeded(excluding: closingWindow)
+                self?.handleWindowWillClose(closingWindow)
             }
         }
+    }
+
+    private func handleWindowWillClose(_ closingWindow: NSWindow?) {
+        guard let closingWindow,
+              closingWindow === dashboardWindow || closingWindow === settingsWindow else {
+            return
+        }
+        if closingWindow === dashboardWindow && !closingWindow.isVisible && !closingWindow.isMiniaturized {
+            state.clearSelectedDay()
+            state.clearSelectedProject()
+            dashboardWindow = nil
+        } else if closingWindow === settingsWindow && !closingWindow.isVisible && !closingWindow.isMiniaturized {
+            settingsWindow = nil
+        }
+        updateDockPolicyIfNeeded(excluding: closingWindow)
     }
 
     private func updateDockPolicyIfNeeded(excluding closingWindow: NSWindow? = nil) {
         let managed = [dashboardWindow, settingsWindow].compactMap { $0 }
         let hasActiveStandardWindow = managed.contains { w in
-            w !== closingWindow && (w.isVisible || w.isMiniaturized)
+            w !== closingWindow && (w.isVisible || w.isMiniaturized || NSApp.isHidden)
         }
         if !hasActiveStandardWindow && NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
@@ -312,8 +345,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             userData,
             &eventHandlerRef
         )
-        if installStatus != noErr {
+        guard installStatus == noErr else {
             logger.warning("InstallEventHandler failed with OSStatus \(installStatus)")
+            return
         }
 
         let hotKeyID = EventHotKeyID(signature: 0x4D4C4B54, id: 1) // 'MLKT'
@@ -328,6 +362,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         )
         if registerStatus != noErr {
             logger.warning("RegisterEventHotKey (⌃⌥T) failed with OSStatus \(registerStatus)")
+            if let eventHandlerRef {
+                RemoveEventHandler(eventHandlerRef)
+                self.eventHandlerRef = nil
+            }
         }
     }
 }
