@@ -12,16 +12,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public let state = AppState()
     private var panelController: DesktopPanelController?
     private var statusItem: NSStatusItem?
+    private var openDashMenuItem: NSMenuItem?
+    private var showWidgetMenuItem: NSMenuItem?
     private var toggle3DMenuItem: NSMenuItem?
     private var floatMenuItem: NSMenuItem?
     private var lockPositionMenuItem: NSMenuItem?
+    private var readoutModeMenuItems: [MenuBarReadoutMode: NSMenuItem] = [:]
+    private var launchAtLoginMenuItem: NSMenuItem?
     private var dashboardWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    nonisolated(unsafe) private var menuBarQuotaWakeTask: Task<Void, Never>?
     nonisolated(unsafe) private var windowCloseObserver: NSObjectProtocol?
 
     deinit {
+        menuBarQuotaWakeTask?.cancel()
         if let windowCloseObserver {
             NotificationCenter.default.removeObserver(windowCloseObserver)
         }
@@ -39,6 +45,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let controller = DesktopPanelController(state: state)
         self.panelController = controller
 
+        state.onShowDesktopWidgetChanged = { [weak controller] visible in
+            if visible {
+                controller?.show()
+            } else {
+                controller?.hide()
+            }
+        }
+        state.onMenuBarStateChanged = { [weak self] in
+            self?.updateMenuBarStatusDisplay()
+        }
+        state.onGlobalHotKeyChanged = { [weak self] in
+            self?.applyGlobalHotKey()
+            self?.syncDashboardMenuShortcut()
+        }
         state.onFloatOnTopChanged = { [weak controller] floatOnTop in
             controller?.applyWindowLevel(floatOnTop: floatOnTop)
         }
@@ -59,15 +79,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.summonSettings()
         }
 
-        controller.show()
+        if state.showDesktopWidget {
+            controller.show()
+        }
         setupMenuBarItem()
+        updateMenuBarStatusDisplay()
         state.startEngineIfNeeded()
-        registerGlobalHotKey()
+        applyGlobalHotKey()
         observeNormalWindowLifecycle()
     }
 
     private func setupMenuBarItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             if let img = NSImage(named: "MenuBarIcon") {
                 img.isTemplate = true
@@ -76,16 +99,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             } else {
                 button.image = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "Milkit")
             }
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
             button.toolTip = "Milkit"
+            button.setAccessibilityLabel("Milkit")
         }
 
         let menu = NSMenu()
         menu.delegate = self
 
-        let openDash = NSMenuItem(title: "Open Analytics Dashboard", action: #selector(menuOpenDashboard), keyEquivalent: "t")
-        openDash.keyEquivalentModifierMask = [.control, .option]
+        let openDash = NSMenuItem(title: "Open Analytics Dashboard", action: #selector(menuOpenDashboard), keyEquivalent: "")
         openDash.target = self
         menu.addItem(openDash)
+        self.openDashMenuItem = openDash
+        syncDashboardMenuShortcut()
 
         let refreshItem = NSMenuItem(title: "Refresh Local Sources", action: #selector(menuRefreshSources), keyEquivalent: "r")
         refreshItem.keyEquivalentModifierMask = [.command]
@@ -93,6 +119,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(refreshItem)
 
         menu.addItem(.separator())
+
+        let showWidgetItem = NSMenuItem(title: "Show Desktop Widget", action: #selector(menuToggleShowDesktopWidget), keyEquivalent: "")
+        showWidgetItem.target = self
+        showWidgetItem.state = state.showDesktopWidget ? .on : .off
+        menu.addItem(showWidgetItem)
+        self.showWidgetMenuItem = showWidgetItem
 
         let toggle3D = NSMenuItem(
             title: state.widgetIs3D ? "Switch Widget to 2D" : "Switch Widget to 3D",
@@ -116,7 +148,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(lockItem)
         self.lockPositionMenuItem = lockItem
 
+        let readoutRoot = NSMenuItem(title: "Menu Bar Display", action: nil, keyEquivalent: "")
+        let readoutSubmenu = NSMenu(title: "Menu Bar Display")
+        readoutModeMenuItems.removeAll()
+        for mode in MenuBarReadoutMode.allCases {
+            let mItem = NSMenuItem(title: mode.rawValue, action: #selector(menuSelectReadoutMode(_:)), keyEquivalent: "")
+            mItem.target = self
+            mItem.representedObject = mode.rawValue
+            mItem.state = (state.menuBarReadoutMode == mode) ? .on : .off
+            readoutSubmenu.addItem(mItem)
+            readoutModeMenuItems[mode] = mItem
+        }
+        readoutRoot.submenu = readoutSubmenu
+        menu.addItem(readoutRoot)
+
         menu.addItem(.separator())
+
+        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(menuToggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = state.launchAtLoginEnabled ? .on : (state.launchAtLoginRequiresApproval ? .mixed : .off)
+        menu.addItem(loginItem)
+        self.launchAtLoginMenuItem = loginItem
 
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -129,10 +181,68 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.statusItem = item
     }
 
+    private func syncDashboardMenuShortcut() {
+        guard let openDashMenuItem else { return }
+        if state.globalHotKeyEnabled, let keyEq = state.globalHotKeyConfig.menuKeyEquivalent {
+            openDashMenuItem.keyEquivalent = keyEq
+            var mask: NSEvent.ModifierFlags = []
+            if state.globalHotKeyConfig.hasControl { mask.insert(.control) }
+            if state.globalHotKeyConfig.hasOption { mask.insert(.option) }
+            if state.globalHotKeyConfig.hasShift { mask.insert(.shift) }
+            if state.globalHotKeyConfig.hasCommand { mask.insert(.command) }
+            openDashMenuItem.keyEquivalentModifierMask = mask
+        } else {
+            openDashMenuItem.keyEquivalent = ""
+            openDashMenuItem.keyEquivalentModifierMask = []
+        }
+    }
+
+    private func updateMenuBarStatusDisplay() {
+        guard let item = statusItem, let button = item.button else { return }
+        let now = Date()
+        let title = state.menuBarStatusTitle(at: now)
+        button.toolTip = state.menuBarTooltip(at: now)
+        if title.isEmpty {
+            button.title = ""
+            button.imagePosition = .imageOnly
+            item.length = NSStatusItem.squareLength
+        } else {
+            button.title = title
+            button.imagePosition = .imageLeading
+            item.length = NSStatusItem.variableLength
+        }
+        scheduleNextMenuBarQuotaWakeIfNeeded(from: now)
+    }
+
+    private func scheduleNextMenuBarQuotaWakeIfNeeded(from now: Date) {
+        menuBarQuotaWakeTask?.cancel()
+        menuBarQuotaWakeTask = nil
+        guard let nextWake = state.nextMenuBarQuotaWakeDate(after: now) else { return }
+        let waitSeconds = max(1.0, nextWake.timeIntervalSince(now))
+        menuBarQuotaWakeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(waitSeconds))
+            guard !Task.isCancelled else { return }
+            self?.updateMenuBarStatusDisplay()
+        }
+    }
+
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        state.refreshLaunchAtLoginStatus()
+        updateMenuBarStatusDisplay()
+        syncDashboardMenuShortcut()
+        showWidgetMenuItem?.state = state.showDesktopWidget ? .on : .off
         toggle3DMenuItem?.title = state.widgetIs3D ? "Switch Widget to 2D" : "Switch Widget to 3D"
+        toggle3DMenuItem?.isEnabled = state.showDesktopWidget
         floatMenuItem?.state = state.floatOnTop ? .on : .off
+        floatMenuItem?.isEnabled = state.showDesktopWidget
         lockPositionMenuItem?.state = state.widgetLockPosition ? .on : .off
+        lockPositionMenuItem?.isEnabled = state.showDesktopWidget
+        for (mode, mItem) in readoutModeMenuItems {
+            mItem.state = (state.menuBarReadoutMode == mode) ? .on : .off
+        }
+        launchAtLoginMenuItem?.state = state.launchAtLoginEnabled
+            ? .on
+            : (state.launchAtLoginRequiresApproval ? .mixed : .off)
     }
 
     @objc private func menuOpenDashboard() {
@@ -142,6 +252,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func menuRefreshSources() {
         SoundEngine.shared.play(.click)
         state.refreshNow()
+    }
+
+    @objc private func menuToggleShowDesktopWidget() {
+        SoundEngine.shared.play(.click)
+        state.showDesktopWidget.toggle()
     }
 
     @objc private func menuToggleWidget3D() {
@@ -159,11 +274,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         state.widgetLockPosition.toggle()
     }
 
+    @objc private func menuSelectReadoutMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = MenuBarReadoutMode(rawValue: raw) else { return }
+        SoundEngine.shared.play(.click)
+        state.menuBarReadoutMode = mode
+    }
+
+    @objc private func menuToggleLaunchAtLogin() {
+        SoundEngine.shared.play(.click)
+        state.toggleLaunchAtLogin()
+        if state.launchAtLoginRequiresApproval || state.launchAtLoginError != nil {
+            summonSettings()
+        }
+    }
+
     @objc private func menuOpenSettings() {
         summonSettings()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        menuBarQuotaWakeTask?.cancel()
+        menuBarQuotaWakeTask = nil
         panelController?.flushFrameSave()
         if let windowCloseObserver {
             NotificationCenter.default.removeObserver(windowCloseObserver)
@@ -197,6 +329,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func summonDashboard() {
+        state.reconcileWatchersIfNeeded()
         NSApp.setActivationPolicy(.regular)
         if let existing = dashboardWindow {
             Self.applyWindowAppearance(state.appearanceOverride, to: existing)
@@ -225,6 +358,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func summonSettings() {
+        state.refreshLaunchAtLoginStatus()
+        state.refreshActivePricingOverrideCount()
         NSApp.setActivationPolicy(.regular)
         if let existing = settingsWindow {
             Self.applyWindowAppearance(state.appearanceOverride, to: existing)
@@ -237,11 +372,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let win = NSWindow(contentViewController: hosting)
             win.title = "Milkit Settings"
             win.styleMask = [.titled, .closable]
-            win.setContentSize(NSSize(width: 460, height: 540))
+            win.setContentSize(NSSize(width: 500, height: 640))
             win.isReleasedWhenClosed = false
             win.center()
-            win.setFrameUsingName("MilkitSettingsWindowV4")
-            win.setFrameAutosaveName("MilkitSettingsWindowV4")
+            win.setFrameUsingName("MilkitSettingsWindowV5")
+            win.setFrameAutosaveName("MilkitSettingsWindowV5")
             Self.applyWindowAppearance(state.appearanceOverride, to: win)
             self.settingsWindow = win
             win.makeKeyAndOrderFront(nil)
@@ -269,6 +404,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard let closingWindow,
               closingWindow === dashboardWindow || closingWindow === settingsWindow else {
             return
+        }
+        if closingWindow === settingsWindow && state.isRecordingGlobalHotKey {
+            state.isRecordingGlobalHotKey = false
         }
         if closingWindow === dashboardWindow && !closingWindow.isVisible && !closingWindow.isMiniaturized {
             state.clearSelectedDay()
@@ -304,68 +442,86 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    // MARK: - Carbon Global HotKey (⌃⌥T)
+    // MARK: - Carbon Global HotKey (Configurable, Zero Accessibility Permissions)
 
-    private func registerGlobalHotKey() {
-        guard hotKeyRef == nil else { return }
-
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        let userData = Unmanaged.passUnretained(self).toOpaque()
-        let handler: EventHandlerUPP = { _, event, userData in
-            guard let event, let userData else { return OSStatus(eventNotHandledErr) }
-            var hotKeyID = EventHotKeyID()
-            let status = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hotKeyID
-            )
-            guard status == noErr, hotKeyID.signature == 0x4D4C4B54, hotKeyID.id == 1 else {
-                return OSStatus(eventNotHandledErr)
-            }
-            let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
-            Task { @MainActor in
-                delegate.summonDashboard()
-            }
-            return noErr
+    private func applyGlobalHotKey() {
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
         }
 
-        let installStatus = InstallEventHandler(
-            GetApplicationEventTarget(),
-            handler,
-            1,
-            &eventSpec,
-            userData,
-            &eventHandlerRef
-        )
-        guard installStatus == noErr else {
-            logger.warning("InstallEventHandler failed with OSStatus \(installStatus)")
+        guard state.globalHotKeyEnabled else {
+            state.globalHotKeyRegistrationError = nil
+            return
+        }
+        if state.isRecordingGlobalHotKey {
             return
         }
 
+        let config = state.globalHotKeyConfig
+        guard config.isValid else {
+            state.globalHotKeyRegistrationError = "Invalid shortcut configuration."
+            return
+        }
+
+        if eventHandlerRef == nil {
+            var eventSpec = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
+
+            let userData = Unmanaged.passUnretained(self).toOpaque()
+            let handler: EventHandlerUPP = { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard status == noErr, hotKeyID.signature == 0x4D4C4B54, hotKeyID.id == 1 else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    delegate.summonDashboard()
+                }
+                return noErr
+            }
+
+            let installStatus = InstallEventHandler(
+                GetApplicationEventTarget(),
+                handler,
+                1,
+                &eventSpec,
+                userData,
+                &eventHandlerRef
+            )
+            guard installStatus == noErr else {
+                logger.warning("InstallEventHandler failed with OSStatus \(installStatus)")
+                state.globalHotKeyRegistrationError = "Could not initialize macOS hotkey handler (\(installStatus))."
+                return
+            }
+        }
+
         let hotKeyID = EventHotKeyID(signature: 0x4D4C4B54, id: 1) // 'MLKT'
-        // kVK_ANSI_T = 17, modifiers = controlKey + optionKey (⌃⌥T — zero collision with browser ⌘⇧T)
         let registerStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_T),
-            UInt32(controlKey | optionKey),
+            config.keyCode,
+            config.carbonModifiers,
             hotKeyID,
             GetApplicationEventTarget(),
             0,
             &hotKeyRef
         )
         if registerStatus != noErr {
-            logger.warning("RegisterEventHotKey (⌃⌥T) failed with OSStatus \(registerStatus)")
-            if let eventHandlerRef {
-                RemoveEventHandler(eventHandlerRef)
-                self.eventHandlerRef = nil
-            }
+            logger.warning("RegisterEventHotKey failed with OSStatus \(registerStatus)")
+            state.globalHotKeyRegistrationError = "Shortcut \(config.displayString) is already registered by another app."
+        } else {
+            state.globalHotKeyRegistrationError = nil
         }
     }
 }

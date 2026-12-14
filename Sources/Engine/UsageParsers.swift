@@ -11,26 +11,34 @@ public enum RealHomeResolver {
         return FileManager.default.homeDirectoryForCurrentUser
     }
 
-    /// Honors `CLAUDE_CONFIG_DIR` when set, otherwise falls back to `~/.claude`.
-    public static var claudeConfigDirectory: URL {
+    /// Honors `CLAUDE_CONFIG_DIR` when set, otherwise falls back to `<home>/.claude`.
+    public static func claudeConfigDirectory(home: URL) -> URL {
         if let override = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
             let expanded = (override as NSString).expandingTildeInPath
             return URL(fileURLWithPath: expanded, isDirectory: true)
         }
-        return homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+        return home.appendingPathComponent(".claude", isDirectory: true)
     }
 
-    /// Honors `CODEX_HOME` when set, otherwise falls back to `~/.codex`.
-    public static var codexHomeDirectory: URL {
+    public static var claudeConfigDirectory: URL {
+        claudeConfigDirectory(home: homeDirectory)
+    }
+
+    /// Honors `CODEX_HOME` when set, otherwise falls back to `<home>/.codex`.
+    public static func codexHomeDirectory(home: URL) -> URL {
         if let override = ProcessInfo.processInfo.environment["CODEX_HOME"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
             let expanded = (override as NSString).expandingTildeInPath
             return URL(fileURLWithPath: expanded, isDirectory: true)
         }
-        return homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        return home.appendingPathComponent(".codex", isDirectory: true)
+    }
+
+    public static var codexHomeDirectory: URL {
+        codexHomeDirectory(home: homeDirectory)
     }
 }
 

@@ -34,13 +34,13 @@
 
 ## Highlights
 
-- **Native macOS Desktop Widget**: Liquid Glass (`NSGlassEffectView` on macOS 26+, frosted `NSVisualEffectView` fallback on macOS 15 Sequoia), pinned to your desktop plane, fluidly resizable (`340×220` to `720×460`), with hold-to-drag positioning and Menu Bar quick controls.
+- **Native macOS Desktop Widget & Menu Bar**: Liquid Glass (`NSGlassEffectView` on macOS 26+, frosted `NSVisualEffectView` fallback on macOS 15 Sequoia), pinned to your desktop plane, fluidly resizable (`340×220` to `720×460`), with hold-to-drag positioning, **Launch at Login** (`SMAppService`), **Menu-Bar-Only mode** (show/hide desktop widget), and optional live Menu Bar burn (`$`) & quota (`%`) readouts.
 - **Interactive 2D ↔ 3D Coral Heatmap**:
   - Continuous 3D camera-tilt morph between crisp 2D calendar squares (with Skyscanner-style adaptive KPI micro-labels) and a `~29°` isometric 3D tower skyline.
   - **Sticky 3D Orbit & Focal-Point Zoom** (`65%–260%`): orbit freely with 2-finger trackpad slide or mouse drag, zoom with trackpad pinch, mouse wheel, or `⌘/⌥ + Scroll`, pan with `⇧ + Drag`, and reset with `↺ Reset` or double-click.
   - Floating hover callout pill above every tower and subtle modal-acoustic UI sound effects (toggleable in Settings).
-- **Analytics Dashboard (`⌃⌥T`)**: Overview velocity spline chart, Projects breakdown table, Models & Quotas table, provider filtering, and day-by-day drill-down.
-- **Zero-Lag & Privacy-First**: Read-only incremental SQLite & C-streamed JSONL ingestion (`~2 MB` peak parser RAM) driven by kernel `FSEvents`. Never sends data over the network and never writes into third-party tool databases.
+- **Analytics Dashboard & Subscription ROI (`⌃⌥T`)**: Overview velocity spline chart, Projects breakdown drawer & table, Models & Live Quotas table, 7×24 Insights cadence matrix, and **Subscription ROI ("Milking Multiplier")** tracking real API-equivalent value vs. monthly plans (`X.X×` multiplier, net value extracted, and privacy-safe Retina PNG share cards).
+- **Zero-Lag & Privacy-First**: Read-only incremental SQLite & C-streamed JSONL ingestion (`~2 MB` peak parser RAM) driven by dynamic kernel `FSEvents` (auto-detecting newly installed tools, new profiles, and optional extra watch folders), catalog-fingerprinted rollups with optional offline `pricing_overrides.json`, and bounded cold-history compaction. Never sends data over the network and never writes into third-party tool databases.
 
 ## Supported Local AI Tools
 
@@ -53,7 +53,7 @@
 ## Download & Install
 
 - **Requires macOS 15.0 (Sequoia)** or later (macOS 26+ recommended for native Liquid Glass).
-- Download **`Milkit-1.0.1.dmg`** (~2.1 MB) from the [Latest Release](https://github.com/stankela16/milkit/releases/latest) and drag **Milkit** into **Applications**.
+- Download the latest Universal **`Milkit-<version>.dmg`** (Apple Silicon + Intel, with `.sha256` checksum) from [GitHub Releases](https://github.com/stankela16/milkit/releases/latest) and drag **Milkit** into **Applications**.
 
 > **First launch (ad-hoc signed open-source build):** Because this build is not Apple-notarized, macOS Gatekeeper may block the first launch. Run this once in Terminal:
 > ```bash
@@ -86,12 +86,32 @@ open build/DerivedData/Build/Products/Release/Milkit.app
 
 | Shortcut | Action |
 |---|---|
-| `⌃⌥T` | Open Analytics Dashboard (global hotkey, no Accessibility permission required) |
-| `⌘1` / `⌘2` / `⌘3` | Switch Dashboard tabs (Overview / Projects / Models & Quotas) |
+| `⌃⌥T` | Open Analytics Dashboard (global hotkey, customizable or toggleable in Settings, zero Accessibility permission required) |
+| `⌘1` / `⌘2` / `⌘3` / `⌘4` | Switch Dashboard tabs (Overview / Projects / Models / Insights) |
 | `⌘D` | Toggle Dashboard 2D ↔ 3D heatmap |
 | `⌘⌥D` | Toggle Desktop Widget 2D ↔ 3D heatmap |
 | `⌘R` | Refresh local sources |
 | `⌘,` | Open Settings |
+
+## Offline Custom Pricing Overrides
+
+To override built-in token rates or add custom local/enterprise model slugs without recompiling, place an optional `pricing_overrides.json` inside `~/Library/Application Support/Milkit/`:
+
+```json
+{
+  "models": {
+    "my-enterprise-sonnet": {
+      "inputPerMillion": 3.0,
+      "outputPerMillion": 15.0,
+      "cacheReadPerMillion": 0.3,
+      "cacheCreatePerMillion": 3.75,
+      "isEstimated": false
+    }
+  }
+}
+```
+
+Milkit fingerprints active catalog rates inside `usage_rollup.sqlite` and automatically re-indexes local logs whenever `pricing_overrides.json` or built-in catalog rates change.
 
 ## Architecture
 

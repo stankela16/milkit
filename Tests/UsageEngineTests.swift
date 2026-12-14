@@ -1,3 +1,5 @@
+import AppKit
+import Carbon.HIToolbox
 import SQLite3
 import XCTest
 @testable import Milkit
@@ -2288,5 +2290,1211 @@ final class UsageEngineTests: XCTestCase {
         XCTAssertEqual(AnalyticsFormat.relativeDayLabel(nil, now: now), "No activity")
         XCTAssertEqual(AnalyticsFormat.hourLabel(5), "05:00")
         XCTAssertEqual(AnalyticsFormat.shortDayKey("2026-11-26"), "Nov 26")
+    }
+
+    // MARK: - Launch at Login, Menu-Bar-Only Mode, Live Menu Bar Readouts & Configurable Global HotKey
+
+    @MainActor
+    private final class MockLaunchAtLoginController: LaunchAtLoginControlling {
+        var state: LaunchAtLoginState = .notRegistered
+        var nextError: Error?
+        var registerCalls = 0
+        var unregisterCalls = 0
+        var openedSettingsCalls = 0
+
+        var currentState: LaunchAtLoginState { state }
+
+        func register() throws {
+            registerCalls += 1
+            if let err = nextError {
+                nextError = nil
+                throw err
+            }
+            if state == .enabled || state == .requiresApproval {
+                throw NSError(domain: "SMAppServiceErrorDomain", code: 1, userInfo: [NSLocalizedDescriptionKey: "kSMErrorAlreadyRegistered"])
+            }
+            state = .enabled
+        }
+
+        func unregister() throws {
+            unregisterCalls += 1
+            if let err = nextError {
+                nextError = nil
+                throw err
+            }
+            if state == .notRegistered {
+                throw NSError(domain: "SMAppServiceErrorDomain", code: 2, userInfo: [NSLocalizedDescriptionKey: "kSMErrorJobNotFound"])
+            }
+            state = .notRegistered
+        }
+
+        func openSystemSettingsLoginItems() {
+            openedSettingsCalls += 1
+        }
+    }
+
+    @MainActor
+    func testLaunchAtLoginStateMachineAndErrorHandling() {
+        let suiteName = "io.github.stankela16.milkit.tests.login.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let mock = MockLaunchAtLoginController()
+        let state = AppState(userDefaults: ud, launchAtLoginController: mock)
+        XCTAssertFalse(state.launchAtLoginEnabled)
+        XCTAssertFalse(state.launchAtLoginRequiresApproval)
+        XCTAssertNil(state.launchAtLoginError)
+
+        // 1. Enable cleanly (and redundant setLaunchAtLogin(true) must NOT re-call register() or throw kSMErrorAlreadyRegistered)
+        state.setLaunchAtLogin(true)
+        XCTAssertEqual(mock.registerCalls, 1)
+        XCTAssertTrue(state.launchAtLoginEnabled)
+        XCTAssertNil(state.launchAtLoginError)
+        state.setLaunchAtLogin(true)
+        XCTAssertEqual(mock.registerCalls, 1)
+        XCTAssertNil(state.launchAtLoginError)
+
+        // 2. External approval-required transition: setLaunchAtLogin(true) surfaces approval prompt without calling register(),
+        //    and toggleLaunchAtLogin() from .requiresApproval unregisters cleanly back to .notRegistered!
+        mock.state = .requiresApproval
+        state.refreshLaunchAtLoginStatus()
+        state.setLaunchAtLogin(true)
+        XCTAssertEqual(mock.registerCalls, 1)
+        XCTAssertFalse(state.launchAtLoginEnabled)
+        XCTAssertTrue(state.launchAtLoginRequiresApproval)
+        XCTAssertNotNil(state.launchAtLoginError)
+
+        state.openLoginItemsSystemSettings()
+        XCTAssertEqual(mock.openedSettingsCalls, 1)
+
+        // 3. Toggle / disable from .requiresApproval cleanly unregisters and clears error (and redundant false is idempotent)
+        state.toggleLaunchAtLogin()
+        XCTAssertEqual(mock.unregisterCalls, 1)
+        XCTAssertFalse(state.launchAtLoginEnabled)
+        XCTAssertFalse(state.launchAtLoginRequiresApproval)
+        XCTAssertNil(state.launchAtLoginError)
+        state.setLaunchAtLogin(false)
+        XCTAssertEqual(mock.unregisterCalls, 1)
+
+        // 4. Registration failure reverts state and surfaces error
+        mock.nextError = NSError(domain: "SMAppServiceErrorDomain", code: 1, userInfo: [NSLocalizedDescriptionKey: "Operation not permitted"])
+        state.setLaunchAtLogin(true)
+        XCTAssertFalse(state.launchAtLoginEnabled)
+        XCTAssertEqual(state.launchAtLoginError, "Operation not permitted")
+    }
+
+    @MainActor
+    func testDesktopWidgetVisibilityMenuBarReadoutsAndQuotaWakeSchedule() {
+        let suiteName = "io.github.stankela16.milkit.tests.menubar.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let mock = MockLaunchAtLoginController()
+        let state = AppState(userDefaults: ud, launchAtLoginController: mock)
+        XCTAssertTrue(state.showDesktopWidget)
+        XCTAssertEqual(state.menuBarReadoutMode, .iconOnly)
+
+        var visibilityEvents: [Bool] = []
+        var menuBarUpdateCount = 0
+        state.onShowDesktopWidgetChanged = { visibilityEvents.append($0) }
+        state.onMenuBarStateChanged = { menuBarUpdateCount += 1 }
+
+        state.showDesktopWidget = false
+        XCTAssertEqual(visibilityEvents, [false])
+
+        let now = Self.fixedNow
+        let todayKey = LocalDateFormatting.dayAndHour(from: now).day
+        let todayAct = DayActivity(
+            day: todayKey,
+            date: now,
+            inputTokens: 500_000,
+            outputTokens: 100_000,
+            cacheReadTokens: 200_000,
+            cacheCreateTokens: 0,
+            costUSD: 14.25,
+            cacheSavedUSD: 2.50,
+            claudeCostUSD: 14.25,
+            codexCostUSD: 0,
+            agyCostUSD: 0,
+            sessions: 3,
+            topProject: "milkit",
+            isEstimated: false
+        )
+        let resetDate = now.addingTimeInterval(1_800)
+        let quota = QuotaItem(
+            id: "cc-5h",
+            label: "Claude 5h",
+            sublabel: "Max",
+            provider: .claude,
+            usedFraction: 0.64,
+            resetsAt: resetDate,
+            fetchedAt: now.addingTimeInterval(-120),
+            isAvailable: true
+        )
+        state.widgetSnapshot = UsageSnapshot(
+            generatedAt: now,
+            dailySeries: [todayAct],
+            today: todayAct,
+            currentStreakDays: 5,
+            longestStreakDays: 10,
+            projects: [],
+            models: [],
+            quotas: [quota],
+            ingestion: .idle,
+            analytics: .empty
+        )
+
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "")
+        XCTAssertNil(state.nextMenuBarQuotaWakeDate(after: now))
+
+        state.menuBarReadoutMode = .todayUSD
+        XCTAssertEqual(menuBarUpdateCount, 1)
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "$14.2")
+        XCTAssertNil(state.nextMenuBarQuotaWakeDate(after: now))
+
+        state.menuBarReadoutMode = .topQuota
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "64%")
+        let wake = state.nextMenuBarQuotaWakeDate(after: now)
+        XCTAssertNotNil(wake)
+        XCTAssertEqual(wake!.timeIntervalSince(resetDate), 1.0, accuracy: 0.01)
+        // After quota reset window expires, menu bar readout drops to 0%
+        XCTAssertEqual(state.menuBarStatusTitle(at: resetDate.addingTimeInterval(2)), "0%")
+
+        state.menuBarReadoutMode = .burnAndQuota
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "$14.2 · 64%")
+        XCTAssertTrue(state.menuBarTooltip(at: now).contains("Claude 5h: 64%"))
+
+        // Empty quotas fallback cleanly without ugly separators in burnAndQuota
+        state.widgetSnapshot = UsageSnapshot(
+            generatedAt: now,
+            dailySeries: [todayAct],
+            today: todayAct,
+            currentStreakDays: 5,
+            longestStreakDays: 10,
+            projects: [],
+            models: [],
+            quotas: [],
+            ingestion: .idle,
+            analytics: .empty
+        )
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "$14.2")
+        state.menuBarReadoutMode = .topQuota
+        XCTAssertEqual(state.menuBarStatusTitle(at: now), "—")
+
+        // Verify persistence across AppState reload
+        let reloaded = AppState(userDefaults: ud, launchAtLoginController: mock)
+        XCTAssertFalse(reloaded.showDesktopWidget)
+        XCTAssertEqual(reloaded.menuBarReadoutMode, .topQuota)
+    }
+
+    @MainActor
+    func testGlobalHotKeyValidationAndPersistence() {
+        let def = GlobalHotKeyConfig.defaultConfig
+        XCTAssertTrue(def.isValid)
+        XCTAssertEqual(def.displayString, "⌃⌥T")
+        XCTAssertEqual(def.menuKeyEquivalent, "t")
+
+        // Reject bare keys, Shift-only keys, unknown keycodes, and reserved single-Command shortcuts
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: 0).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: UInt32(shiftKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: 999, carbonModifiers: UInt32(controlKey | optionKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: UInt32(cmdKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_Comma), carbonModifiers: UInt32(cmdKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(cmdKey)).isValid)
+        XCTAssertFalse(GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_1), carbonModifiers: UInt32(cmdKey)).isValid)
+
+        // Accept valid multi-modifier and function/space shortcuts
+        let custom = GlobalHotKeyConfig(
+            keyCode: UInt32(kVK_ANSI_K),
+            carbonModifiers: UInt32(controlKey | optionKey | cmdKey)
+        )
+        XCTAssertTrue(custom.isValid)
+        XCTAssertEqual(custom.displayString, "⌃⌥⌘K")
+        XCTAssertEqual(custom.menuKeyEquivalent, "k")
+
+        let fKey = GlobalHotKeyConfig(keyCode: UInt32(kVK_F5), carbonModifiers: UInt32(controlKey))
+        XCTAssertTrue(fKey.isValid)
+        XCTAssertEqual(fKey.displayString, "⌃F5")
+        XCTAssertNil(fKey.menuKeyEquivalent)
+
+        let suiteName = "io.github.stankela16.milkit.tests.hotkey.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: ud, launchAtLoginController: MockLaunchAtLoginController())
+        var hotKeyCallbacks = 0
+        state.onGlobalHotKeyChanged = { hotKeyCallbacks += 1 }
+
+        state.globalHotKeyConfig = custom
+        XCTAssertEqual(state.globalHotKeyConfig, custom)
+        XCTAssertEqual(hotKeyCallbacks, 1)
+
+        // Assigning an invalid bare key must revert to previous valid config without firing callback
+        state.globalHotKeyConfig = GlobalHotKeyConfig(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: 0)
+        XCTAssertEqual(state.globalHotKeyConfig, custom)
+        XCTAssertEqual(hotKeyCallbacks, 1)
+
+        state.globalHotKeyEnabled = false
+        XCTAssertEqual(hotKeyCallbacks, 2)
+
+        let reloaded = AppState(userDefaults: ud, launchAtLoginController: MockLaunchAtLoginController())
+        XCTAssertFalse(reloaded.globalHotKeyEnabled)
+        XCTAssertEqual(reloaded.globalHotKeyConfig, custom)
+    }
+
+    // MARK: - Subscription ROI ("Milking Multiplier") & Headless PNG Card Export
+
+    @MainActor
+    func testSubscriptionROIMultiplierProrationFilterIsolationAndPrivacySafeExport() throws {
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+
+        var series: [DayActivity] = []
+        for offset in 0..<30 {
+            let d = cal.date(byAdding: .day, value: -(29 - offset), to: todayStart)!
+            let key = LocalDateFormatting.dayAndHour(from: d).day
+            // Last 30 days: Claude = $20/day ($600 total), Codex = $5/day ($150 total), Antigravity = $10/day ($300 total)
+            series.append(DayActivity(
+                day: key,
+                date: d,
+                inputTokens: 1_000_000,
+                outputTokens: 200_000,
+                cacheReadTokens: 3_000_000,
+                cacheCreateTokens: 100_000,
+                costUSD: 35.0,
+                cacheSavedUSD: 12.0,
+                claudeCostUSD: 20.0,
+                codexCostUSD: 5.0,
+                agyCostUSD: 10.0,
+                sessions: 4,
+                topProject: "secret-private-client-repo",
+                isEstimated: false
+            ))
+        }
+        let snapshot = UsageSnapshot(
+            generatedAt: now,
+            dailySeries: series,
+            today: series.last!,
+            currentStreakDays: 14,
+            longestStreakDays: 30,
+            projects: [
+                ProjectStat(
+                    project: "secret-private-client-repo",
+                    totalTokens: 129_000_000,
+                    costUSD: 1_050.0,
+                    cacheSavedUSD: 360.0,
+                    claudeCostUSD: 600.0,
+                    codexCostUSD: 150.0,
+                    agyCostUSD: 300.0,
+                    sessions: 40
+                )
+            ],
+            models: [],
+            quotas: [],
+            ingestion: .idle,
+            analytics: .empty
+        )
+
+        // 1. Unconfigured ($0/mo) -> nil multiplier
+        let zeroROI = SubscriptionROISummary.compute(
+            snapshot: snapshot,
+            rangeDays: 30,
+            providerFilter: .all,
+            plans: SubscriptionPlanCosts()
+        )
+        XCTAssertFalse(zeroROI.hasConfiguredPlan)
+        XCTAssertNil(zeroROI.roiMultiplier)
+
+        // 2. Sanitization of NaN / negative / extreme inputs
+        let sanitizedPlans = SubscriptionPlanCosts(
+            claudeMonthlyUSD: .nan,
+            codexMonthlyUSD: -42.0,
+            antigravityMonthlyUSD: 999_999.0
+        )
+        XCTAssertEqual(sanitizedPlans.claudeMonthlyUSD, 0)
+        XCTAssertEqual(sanitizedPlans.codexMonthlyUSD, 0)
+        XCTAssertEqual(sanitizedPlans.antigravityMonthlyUSD, SubscriptionPlanCosts.maxMonthlyUSD)
+
+        // 3. Mixed configured & unconfigured plans (Claude $20/mo, Codex $0/mo unconfigured, Antigravity $100/mo)
+        //    Subscribed API value = $600 + $300 = $900 on $120/mo -> 7.5x (Codex's $150 MUST NOT inflate numerator!)
+        let plans = SubscriptionPlanCosts(claudeMonthlyUSD: 20.0, codexMonthlyUSD: 0.0, antigravityMonthlyUSD: 100.0)
+        let roi30 = SubscriptionROISummary.compute(
+            snapshot: snapshot,
+            rangeDays: 30,
+            providerFilter: .all,
+            plans: plans
+        )
+        XCTAssertTrue(roi30.hasConfiguredPlan)
+        XCTAssertEqual(roi30.configuredMonthlyUSD, 120.0, accuracy: 0.001)
+        XCTAssertEqual(roi30.periodSubscriptionUSD, 120.0, accuracy: 0.001)
+        XCTAssertEqual(roi30.subscribedAPIEquivalentUSD, 900.0, accuracy: 0.001)
+        XCTAssertEqual(roi30.unconfiguredAPIEquivalentUSD, 150.0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(roi30.roiMultiplier), 7.5, accuracy: 0.001)
+        XCTAssertEqual(roi30.netValueExtractedUSD, 780.0, accuracy: 0.001)
+        XCTAssertEqual(roi30.breakEvenProgress, 1.0, accuracy: 0.001)
+
+        // 4. 7D proration: periodSubscriptionUSD = 120 * (7 / 30) = $28.00; subscribed API = 7 * ($20 + $10) = $210 -> 7.5x
+        let roi7 = SubscriptionROISummary.compute(
+            snapshot: snapshot,
+            rangeDays: 7,
+            providerFilter: .all,
+            plans: plans
+        )
+        XCTAssertEqual(roi7.periodSubscriptionUSD, 28.0, accuracy: 0.001)
+        XCTAssertEqual(roi7.subscribedAPIEquivalentUSD, 210.0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(roi7.roiMultiplier), 7.5, accuracy: 0.001)
+
+        // 5. Single-provider filter (.claude): $600 / $20 = 30.0x
+        let claudeOnlyROI = SubscriptionROISummary.compute(
+            snapshot: snapshot,
+            rangeDays: 30,
+            providerFilter: .claude,
+            plans: plans
+        )
+        XCTAssertEqual(claudeOnlyROI.periodSubscriptionUSD, 20.0, accuracy: 0.001)
+        XCTAssertEqual(claudeOnlyROI.subscribedAPIEquivalentUSD, 600.0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(claudeOnlyROI.roiMultiplier), 30.0, accuracy: 0.001)
+
+        // 6. Sub-break-even negative net value
+        let expensivePlans = SubscriptionPlanCosts(claudeMonthlyUSD: 1_000.0, codexMonthlyUSD: 0, antigravityMonthlyUSD: 0)
+        let subBreakEven = SubscriptionROISummary.compute(
+            snapshot: snapshot,
+            rangeDays: 30,
+            providerFilter: .claude,
+            plans: expensivePlans
+        )
+        XCTAssertEqual(try XCTUnwrap(subBreakEven.roiMultiplier), 0.6, accuracy: 0.001)
+        XCTAssertEqual(subBreakEven.netValueExtractedUSD, -400.0, accuracy: 0.001)
+        XCTAssertEqual(subBreakEven.breakEvenProgress, 0.6, accuracy: 0.001)
+        XCTAssertEqual(NumberFormatting.signedCompactUSD(-400.0), "-$400")
+        XCTAssertEqual(NumberFormatting.formatMultiplier(0.6), "0.6×")
+
+        // 7. Share summary text must NEVER leak private project names
+        let summaryText = roi30.shareSummaryText(timeRangeLabel: "30D", currentStreakDays: 14)
+        XCTAssertTrue(summaryText.contains("7.5×"))
+        XCTAssertFalse(summaryText.contains("secret-private-client-repo"), "Share summary must not leak private project names")
+
+        // 8. Headless 2× Retina PNG Share Card rendering (1200×640 px, valid PNG signature, zero windows spawned)
+        let pngData = try XCTUnwrap(
+            MilkingROIShareCardRenderer.renderPNGData(
+                roi: roi30,
+                timeRangeLabel: "30D",
+                currentStreakDays: 14,
+                dailyCosts: series.map(\.costUSD),
+                scale: 2.0
+            )
+        )
+        let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        XCTAssertEqual(Array(pngData.prefix(8)), pngMagic)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: pngData))
+        XCTAssertEqual(rep.pixelsWide, 1200)
+        XCTAssertEqual(rep.pixelsHigh, 640)
+    }
+
+    // MARK: - PricingCatalog Fingerprinting, Offline pricing_overrides.json, Dynamic FSEvents & Cold Compaction
+
+    func testPricingOverridesValidationAndRollupStoreFingerprintAutoReindex() async throws {
+        defer { PricingCatalog.resetOverrides() }
+        PricingCatalog.resetOverrides()
+
+        let baseFP = PricingCatalog.builtInCatalogFingerprint
+        XCTAssertTrue(baseFP.hasPrefix("v1-"))
+        XCTAssertEqual(PricingCatalog.currentFingerprint, baseFP)
+
+        try await withClearedQuotaEnvAsync {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-pricing-fp-\(UUID().uuidString)", isDirectory: true)
+            let claudeProjDir = tmpDir
+                .appendingPathComponent(".claude/projects/-Users-alice-Developer-milkit", isDirectory: true)
+            try FileManager.default.createDirectory(at: claudeProjDir, withIntermediateDirectories: true)
+            defer {
+                PricingCatalog.resetOverrides()
+                try? FileManager.default.removeItem(at: tmpDir)
+            }
+
+            let now = Date()
+            let isoFormatter = ISO8601DateFormatter()
+            let tsStr = isoFormatter.string(from: now)
+            let jsonlURL = claudeProjDir.appendingPathComponent("sess-1.jsonl")
+            // 1M input tokens on claude-sonnet-4-5 -> built-in $3.00
+            let line = """
+            {"type":"assistant","requestId":"r1","sessionId":"s1","timestamp":"\(tsStr)","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+            """ + "\n"
+            try line.write(to: jsonlURL, atomically: true, encoding: .utf8)
+
+            let appSupportDir = tmpDir.appendingPathComponent("AppSupport", isDirectory: true)
+            try FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+            let dbURL = appSupportDir.appendingPathComponent("usage_rollup.sqlite")
+            let overridesURL = appSupportDir.appendingPathComponent("pricing_overrides.json")
+
+            let engine = try UsageEngine(home: tmpDir, dbURL: dbURL, overridesURL: overridesURL)
+            await engine.refreshNow()
+            let rawSnap1 = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 1)
+            let snap1 = try XCTUnwrap(rawSnap1)
+            XCTAssertEqual(snap1.snapshot.today.costUSD, 3.00, accuracy: 0.001)
+
+            // Write pricing_overrides.json with valid rule ($9.50/1M for claude-sonnet-4-5) + malformed entries (bool/negative) that must be ignored
+            let overridesJSON = """
+            {
+              "models": {
+                "claude-sonnet-4-5": {
+                  "inputPerMillion": 9.5,
+                  "outputPerMillion": 30.0,
+                  "cacheReadPerMillion": 0.95,
+                  "cacheCreatePerMillion": 11.0,
+                  "isEstimated": false
+                },
+                "bad-bool-model": {
+                  "inputPerMillion": true,
+                  "outputPerMillion": 10.0
+                },
+                "bad-neg-model": {
+                  "inputPerMillion": -5.0,
+                  "outputPerMillion": 10.0
+                }
+              }
+            }
+            """
+            try overridesJSON.write(to: overridesURL, atomically: true, encoding: .utf8)
+
+            // Refresh must detect changed PricingCatalog fingerprint, wipe stale $3.00 rollup, and re-index to $9.50!
+            await engine.refreshNow()
+            XCTAssertEqual(PricingCatalog.activeOverrideCount, 1)
+            XCTAssertNotEqual(PricingCatalog.currentFingerprint, baseFP)
+            let rawSnap2 = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 2)
+            let snap2 = try XCTUnwrap(rawSnap2)
+            XCTAssertEqual(snap2.snapshot.today.costUSD, 9.50, accuracy: 0.001)
+
+            // Removing pricing_overrides.json must revert fingerprint to built-in and re-index back to $3.00!
+            try FileManager.default.removeItem(at: overridesURL)
+            await engine.refreshNow()
+            XCTAssertEqual(PricingCatalog.activeOverrideCount, 0)
+            XCTAssertEqual(PricingCatalog.currentFingerprint, baseFP)
+            let rawSnap3 = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 3)
+            let snap3 = try XCTUnwrap(rawSnap3)
+            XCTAssertEqual(snap3.snapshot.today.costUSD, 3.00, accuracy: 0.001)
+        }
+    }
+
+    func testDynamicFSEventsWatchPathRearmAndCustomDataDirectories() async throws {
+        defer { PricingCatalog.resetOverrides() }
+        try await withClearedQuotaEnvAsync {
+            let tmpRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-dynwatch-\(UUID().uuidString)", isDirectory: true)
+            let homeDir = tmpRoot.appendingPathComponent("home", isDirectory: true)
+            let extraDir = tmpRoot.appendingPathComponent("external-archive", isDirectory: true)
+            let dbDir = tmpRoot.appendingPathComponent("db", isDirectory: true)
+            try FileManager.default.createDirectory(at: homeDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+            // Safety validation: reject /, /Users, /System, /tmp, and home root itself; accept valid subfolder
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(URL(fileURLWithPath: "/"), home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(URL(fileURLWithPath: "/Users"), home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(URL(fileURLWithPath: "/System"), home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(homeDir, home: homeDir))
+            XCTAssertNotNil(UsageEngine.validateCustomDataDirectory(extraDir, home: homeDir))
+
+            let dbURL = dbDir.appendingPathComponent("usage.sqlite")
+            let engine = try UsageEngine(home: homeDir, dbURL: dbURL)
+            await engine.start { _, _, _, _, _ in }
+
+            // Initially no provider folders exist inside homeDir
+            let initialWatched = await engine.watchedPathsForTesting()
+            XCTAssertTrue(initialWatched.isEmpty)
+
+            // Create provider & profile directories AFTER launch
+            let claudeProjects = homeDir.appendingPathComponent(".claude/projects", isDirectory: true)
+            let codexSessions = homeDir.appendingPathComponent(".codex/sessions", isDirectory: true)
+            let agyProfile = homeDir.appendingPathComponent("AntigravityProfiles/Profile2/home/.gemini/antigravity/conversations", isDirectory: true)
+            try FileManager.default.createDirectory(at: claudeProjects, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: codexSessions, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: agyProfile, withIntermediateDirectories: true)
+
+            await engine.refreshNow()
+            let rearmedWatched = await engine.watchedPathsForTesting()
+            let canonicalHome = homeDir.resolvingSymlinksInPath().standardizedFileURL.path
+            XCTAssertTrue(rearmedWatched.contains(where: { $0.hasPrefix(canonicalHome + "/.claude") }))
+            XCTAssertTrue(rearmedWatched.contains(where: { $0.hasPrefix(canonicalHome + "/.codex") }))
+            XCTAssertTrue(rearmedWatched.contains(where: { $0.hasPrefix(canonicalHome + "/AntigravityProfiles") }))
+
+            // Populate flat custom archive folder with both a Claude log and a Codex log
+            let iso = ISO8601DateFormatter().string(from: Date())
+            let customClaude = extraDir.appendingPathComponent("archived-claude.jsonl")
+            try """
+            {"type":"assistant","requestId":"ext-r1","sessionId":"ext-s1","cwd":"/Users/alice/Developer/archive-app","timestamp":"\(iso)","message":{"id":"ext-m1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000000,"output_tokens":0}}}
+            """.appending("\n").write(to: customClaude, atomically: true, encoding: .utf8)
+
+            let customCodex = extraDir.appendingPathComponent("archived-codex.jsonl")
+            try """
+            {"timestamp":"\(iso)","type":"session_meta","payload":{"id":"ext-cx-1","cwd":"/Users/alice/Developer/archive-app"}}
+            {"timestamp":"\(iso)","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}
+            {"timestamp":"\(iso)","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0},"total_token_usage":{"total_tokens":1000000}}}}
+            """.appending("\n").write(to: customCodex, atomically: true, encoding: .utf8)
+
+            await engine.setCustomDataDirectories([extraDir])
+            let withExtraWatched = await engine.watchedPathsForTesting()
+            let canonicalExtra = extraDir.resolvingSymlinksInPath().standardizedFileURL.path
+            XCTAssertTrue(withExtraWatched.contains(canonicalExtra))
+
+            let rawSnapWithExtra = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 10)
+            let snapWithExtra = try XCTUnwrap(rawSnapWithExtra)
+            // $3.00 (claude-sonnet-4-5 1M in) + $1.25 (gpt-5.3-codex 1M in) = $4.25
+            XCTAssertEqual(snapWithExtra.snapshot.today.costUSD, 4.25, accuracy: 0.001)
+
+            // Removing the custom folder rebuilds cleanly without orphaned $4.25
+            await engine.setCustomDataDirectories([])
+            let rawSnapAfterRemove = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 11)
+            let snapAfterRemove = try XCTUnwrap(rawSnapAfterRemove)
+            XCTAssertEqual(snapAfterRemove.snapshot.today.costUSD, 0.0, accuracy: 0.001)
+        }
+    }
+
+    func testColdDedupeStateCompactionPreservesCubeGeneralSessionsAndPreventsInodeResetDoubleCount() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-compact-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+        let coldDate = cal.date(byAdding: .day, value: -75, to: todayStart)!
+        let recentDate = cal.date(byAdding: .day, value: -1, to: todayStart)!
+        let coldDay = LocalDateFormatting.dayAndHour(from: coldDate).day
+        let recentDay = LocalDateFormatting.dayAndHour(from: recentDate).day
+        let todayDay = LocalDateFormatting.dayAndHour(from: todayStart).day
+        let coldMtimeNs = Int64(coldDate.timeIntervalSince1970) * 1_000_000_000
+        let recentMtimeNs = Int64(recentDate.timeIntervalSince1970) * 1_000_000_000
+
+        // 1. Cold untouched JSONL file (2 turns = $10.00) -> MUST be pruned from dedupe_state
+        let coldCursor = FileCursor(path: "/tmp/cold.jsonl", inode: 101, byteOffset: 4_096, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: coldMtimeNs)
+        let coldRec1 = UsageRecord(
+            dedupeKey: "cc:cold:1", day: coldDay, hour: 10,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:cold-sess",
+            inputTokens: 500_000, outputTokens: 100_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 5.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        let coldRec2 = UsageRecord(
+            dedupeKey: "cc:cold:2", day: coldDay, hour: 11,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:cold-sess",
+            inputTokens: 500_000, outputTokens: 100_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 5.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(records: [coldRec1, coldRec2], cursor: coldCursor)
+
+        // 2. Cold unattributed 'general' session ($4.00) -> MUST NOT be pruned so reattributeGeneralSessions stays exact
+        let genCursor = FileCursor(path: "/tmp/general.db", inode: 102, byteOffset: 0, lastStepIdx: 1, lastGenIdx: 1, mtimeNs: coldMtimeNs)
+        let genRec = UsageRecord(
+            dedupeKey: "agy:gen:1", day: coldDay, hour: 12,
+            provider: "antigravity", source: "agy-default", model: "gemini-3-pro",
+            project: "general", sessionId: "agy:unmapped-uuid",
+            inputTokens: 400_000, outputTokens: 80_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 4.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(records: [genRec], cursor: genCursor)
+
+        // 3. Cold Antigravity DB with 3 turns ($6.00) -> first 2 pruned, latest watermark row preserved
+        let agyCursor = FileCursor(path: "/tmp/cold-agy.db", inode: 103, byteOffset: 0, lastStepIdx: 3, lastGenIdx: 2, mtimeNs: coldMtimeNs)
+        let agyTurns = (0..<3).map { idx in
+            UsageRecord(
+                dedupeKey: "agy:cold:\(idx)", day: coldDay, hour: 14,
+                provider: "antigravity", source: "agy-default", model: "gemini-3-pro",
+                project: "milkit", sessionId: "agy:cold-conv",
+                inputTokens: 200_000, outputTokens: 40_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 2.00, cacheSavedUSD: 0, isEstimated: false
+            )
+        }
+        try store.saveBatch(records: agyTurns, cursor: agyCursor)
+
+        // 4. Cold turn belonging to a session that was resumed yesterday ($3.00 + $2.00) -> MUST NOT be pruned
+        let activeCursor = FileCursor(path: "/tmp/resumed.jsonl", inode: 104, byteOffset: 2_048, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: coldMtimeNs)
+        let resumedOld = UsageRecord(
+            dedupeKey: "cc:resumed:old", day: coldDay, hour: 9,
+            provider: "claude", source: "claude-code", model: "claude-sonnet-4-5",
+            project: "milkit", sessionId: "cc:long-lived-sess",
+            inputTokens: 300_000, outputTokens: 60_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 3.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(records: [resumedOld], cursor: activeCursor)
+        let resumedRecentCursor = FileCursor(path: "/tmp/resumed-part2.jsonl", inode: 105, byteOffset: 1_024, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: recentMtimeNs)
+        let resumedNew = UsageRecord(
+            dedupeKey: "cc:resumed:new", day: recentDay, hour: 16,
+            provider: "claude", source: "claude-code", model: "claude-sonnet-4-5",
+            project: "milkit", sessionId: "cc:long-lived-sess",
+            inputTokens: 200_000, outputTokens: 40_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 2.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(records: [resumedNew], cursor: resumedRecentCursor)
+
+        XCTAssertEqual(store.dedupeRowCount(), 8)
+        let preSnap = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+        let preTotal = preSnap.dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(preTotal, 25.00, accuracy: 0.0001)
+
+        // Execute cold compaction (45-day retention):
+        // Pruned: coldRec1, coldRec2 (2) + agyTurns[0], agyTurns[1] (2) = 4 rows deleted; 4 rows retained!
+        let deleted = try store.compactColdDedupeState(now: now, retentionDays: 45)
+        XCTAssertEqual(deleted, 4)
+        XCTAssertEqual(store.dedupeRowCount(), 4)
+
+        // hourly_cube 365d total must remain 100% intact ($25.00)
+        let postSnap = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+        let postTotal = postSnap.dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(postTotal, 25.00, accuracy: 0.0001)
+
+        // Attack 1: Re-saving cold records with identical cursor MUST NOT double-count!
+        let deltaSame = try store.saveBatch(records: [coldRec1, coldRec2], cursor: coldCursor)
+        XCTAssertTrue(deltaSame.isEmpty)
+        let afterSameTotal = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+            .dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(afterSameTotal, 25.00, accuracy: 0.0001)
+
+        // Re-compact before testing inode replacement
+        _ = try store.compactColdDedupeState(now: now, retentionDays: 45)
+
+        // Attack 2: Multi-flush cp -R / rsync restore gives /tmp/cold.jsonl a NEW inode (999) across 2 FSEvents flushes
+        // plus a brand-new turn today ($1.50). Neither flush 1 nor flush 2 may double-count old $10.00 -> $26.50 exact!
+        let brandNewToday = UsageRecord(
+            dedupeKey: "cc:cold:today-new", day: todayDay, hour: 15,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:cold-sess",
+            inputTokens: 150_000, outputTokens: 30_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 1.50, cacheSavedUSD: 0, isEstimated: false
+        )
+        let flush1Cursor = FileCursor(
+            path: "/tmp/cold.jsonl",
+            inode: 999,
+            byteOffset: 2_048,
+            lastStepIdx: -1,
+            lastGenIdx: -1,
+            mtimeNs: Int64(now.timeIntervalSince1970) * 1_000_000_000
+        )
+        let deltaFlush1 = try store.saveBatch(records: [coldRec1], cursor: flush1Cursor)
+        XCTAssertTrue(deltaFlush1.isEmpty)
+
+        let flush2Cursor = FileCursor(
+            path: "/tmp/cold.jsonl",
+            inode: 999,
+            byteOffset: 5_120,
+            lastStepIdx: -1,
+            lastGenIdx: -1,
+            mtimeNs: Int64(now.timeIntervalSince1970) * 1_000_000_000
+        )
+        let deltaNewInode = try store.saveBatch(records: [coldRec2, brandNewToday], cursor: flush2Cursor)
+        XCTAssertEqual(deltaNewInode.costUSD, 1.50, accuracy: 0.0001)
+        let afterNewInodeSnap = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+        let afterNewInodeTotal = afterNewInodeSnap.dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(afterNewInodeTotal, 26.50, accuracy: 0.0001)
+
+        // Attack 3: Late project map resolution for 75-day-old 'general' session still re-attributes cleanly!
+        let moved = try store.reattributeGeneralSessions(["unmapped-uuid": "resolved-workspace"])
+        XCTAssertEqual(moved, 1)
+        let reattrSnap = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+        XCTAssertNil(reattrSnap.projects.first(where: { $0.project == "general" }))
+        let resolvedProj = try XCTUnwrap(reattrSnap.projects.first(where: { $0.project == "resolved-workspace" }))
+        XCTAssertEqual(resolvedProj.costUSD, 4.00, accuracy: 0.0001)
+    }
+
+    // MARK: - Extracted 3D Isometric Camera Rig, Projection & 360° Hit-Testing Suite
+
+    @MainActor
+    func testHeatmapOrbitRigPhysicsBoundsAnchorZoomAndSpringReset() {
+        let rig = HeatmapOrbitRig()
+        XCTAssertFalse(rig.isOffsetFromRest)
+        XCTAssertEqual(rig.zoomPercent, 100)
+
+        // NaN deltas must be ignored safely
+        rig.applyDelta(dx: .nan, dy: .infinity)
+        XCTAssertEqual(rig.targetYaw, 0.0)
+        XCTAssertEqual(rig.targetPitchAdd, 0.0)
+
+        // Extreme orbit deltas clamp to bounds
+        rig.applyDelta(dx: 100_000, dy: 100_000)
+        XCTAssertEqual(rig.targetYaw, HeatmapOrbitRig.maxYaw, accuracy: 0.0001)
+        XCTAssertEqual(rig.targetPitchAdd, HeatmapOrbitRig.maxPitchAdd, accuracy: 0.0001)
+        XCTAssertTrue(rig.isOffsetFromRest)
+
+        // Pan is ignored when zoom <= 1.01
+        let canvas = CGSize(width: 600, height: 300)
+        rig.applyPan(dx: 50, dy: 40, canvasSize: canvas)
+        XCTAssertEqual(rig.targetPanX, 0.0)
+        XCTAssertEqual(rig.targetPanY, 0.0)
+
+        // Anchor zoom shifts pan toward cursor and clamps zoom within [0.65, 2.60]
+        rig.applyZoom(factor: 10.0, anchor: CGPoint(x: 150, y: 80), canvasSize: canvas, continuous: true)
+        XCTAssertEqual(rig.targetZoom, HeatmapOrbitRig.maxZoom, accuracy: 0.0001)
+        XCTAssertNotEqual(rig.targetPanX, 0.0)
+        XCTAssertNotEqual(rig.targetPanY, 0.0)
+        rig.finishInteraction()
+
+        // Step exponential follow until parked at target
+        var t = Self.fixedNow
+        var settled = false
+        for _ in 0..<240 {
+            t = t.addingTimeInterval(1.0 / 60.0)
+            if rig.step(to: t) {
+                settled = true
+                break
+            }
+        }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(rig.yaw, HeatmapOrbitRig.maxYaw, accuracy: 0.001)
+        XCTAssertEqual(rig.zoom, HeatmapOrbitRig.maxZoom, accuracy: 0.001)
+
+        // Critically-damped spring reset back to exact rest origin (0, 0, 1.0, 0, 0)
+        rig.resetToOrigin()
+        var resetSettled = false
+        for _ in 0..<360 {
+            t = t.addingTimeInterval(1.0 / 60.0)
+            if rig.step(to: t) {
+                resetSettled = true
+                break
+            }
+        }
+        XCTAssertTrue(resetSettled)
+        XCTAssertFalse(rig.isOffsetFromRest)
+        XCTAssertEqual(rig.yaw, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(rig.pitchAdd, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(rig.zoom, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(rig.panX, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(rig.panY, 0.0, accuracy: 0.0001)
+    }
+
+    func testHeatmapProjectionCellTiersMicroLabelsPainterDepthAnd360HitTesting() throws {
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+
+        // 1. Micro-label formatting across USD, Tokens, and Sessions
+        func sampleDay(cost: Double, tokens: Int64, sessions: Int) -> DayActivity {
+            DayActivity(
+                day: "2026-11-26", date: todayStart,
+                inputTokens: tokens, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: cost, cacheSavedUSD: 0, claudeCostUSD: cost, codexCostUSD: 0, agyCostUSD: 0,
+                sessions: sessions, topProject: "milkit", isEstimated: false
+            )
+        }
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 0.0, tokens: 0, sessions: 0), metric: .usd), "")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 0.42, tokens: 0, sessions: 1), metric: .usd), "<1")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 4.2, tokens: 0, sessions: 1), metric: .usd), "4.2")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 5.0, tokens: 0, sessions: 1), metric: .usd), "5")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 84.6, tokens: 0, sessions: 1), metric: .usd), "85")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 1_240, tokens: 0, sessions: 1), metric: .usd), "1.2K")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 0, tokens: 42_000, sessions: 1), metric: .tokens), "42K")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 0, tokens: 2_400_000, sessions: 1), metric: .tokens), "2.4M")
+        XCTAssertEqual(HeatmapProjection.formatMicroLabel(activity: sampleDay(cost: 0, tokens: 0, sessions: 12), metric: .sessions), "12")
+
+        // 2. Build 10-week grid with known high tower on today
+        var days: [DayActivity] = []
+        for offset in 0..<30 {
+            let d = cal.date(byAdding: .day, value: -offset, to: todayStart)!
+            let key = LocalDateFormatting.dayAndHour(from: d).day
+            let cost = (offset == 0) ? 120.0 : (offset % 3 == 0 ? 15.0 : 0.0)
+            days.append(DayActivity(
+                day: key, date: d,
+                inputTokens: cost > 0 ? 500_000 : 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: cost, cacheSavedUSD: 0, claudeCostUSD: cost, codexCostUSD: 0, agyCostUSD: 0,
+                sessions: cost > 0 ? 2 : 0, topProject: "milkit", isEstimated: false
+            ))
+        }
+        let cells = HeatmapProjection.buildCells(days: days, weekCount: 10, metric: .usd, now: now, calendar: cal)
+        XCTAssertFalse(cells.isEmpty)
+        let todayCell = try XCTUnwrap(cells.first(where: { $0.isToday }))
+        XCTAssertEqual(todayCell.tier, 4)
+        XCTAssertEqual(todayCell.microLabel, "120")
+
+        // 3. Verify Riff 05 resting side-wall shading calibration (~0.78 left face, ~0.60 right face)
+        let canvasSize = CGSize(width: 720, height: 300)
+        let restGeom = HeatmapLayoutGeometry(
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            cells: cells,
+            yaw: 0.0,
+            pitchAdd: 0.0,
+            zoom: 1.0,
+            pan: .zero
+        )
+        let c0 = restGeom.isoCenter(week: todayCell.week, day: todayCell.dayOfWeek)
+        let verts = restGeom.diamondVertices(at: c0) // [N(0), E(1), S(2), W(3)]
+        // Edge E->S (1->2) is right front wall; Edge S->W (2->3) is left front wall
+        let rightShade = HeatmapProjection.sideShadeFactor(edgeDX: verts[2].x - verts[1].x, edgeDY: verts[2].y - verts[1].y)
+        let leftShade = HeatmapProjection.sideShadeFactor(edgeDX: verts[3].x - verts[2].x, edgeDY: verts[3].y - verts[2].y)
+        XCTAssertEqual(leftShade, 0.78, accuracy: 0.015)
+        XCTAssertEqual(rightShade, 0.60, accuracy: 0.015)
+
+        // 4. Exact 2D hit-testing (progress = 0.0)
+        let flatPt = restGeom.flatCenter(week: todayCell.week, day: todayCell.dayOfWeek)
+        let hit2D = HeatmapProjection.hitTest(
+            point: flatPt,
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 0.0,
+            yaw: 0.0,
+            pitchAdd: 0.0,
+            zoom: 1.0,
+            pan: .zero
+        )
+        XCTAssertEqual(hit2D?.id, todayCell.id)
+
+        // 5. Exact 3D roof & front-wall hit-testing at rest AND rotated + zoomed (yaw = 2.1, zoom = 1.6)
+        let hToday = restGeom.tierHeight(todayCell.tier)
+        let roofCenterRest = CGPoint(x: c0.x, y: c0.y - hToday)
+        let hit3DRoof = HeatmapProjection.hitTest(
+            point: roofCenterRest,
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 1.0,
+            yaw: 0.0,
+            pitchAdd: 0.0,
+            zoom: 1.0,
+            pan: .zero
+        )
+        XCTAssertEqual(hit3DRoof?.id, todayCell.id)
+
+        // Midpoint on today's front wall (since today is frontmost corner at yaw=0, nothing occludes it)
+        let wallMidPt = CGPoint(x: c0.x, y: c0.y - hToday * 0.5)
+        let hit3DWall = HeatmapProjection.hitTest(
+            point: wallMidPt,
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 1.0,
+            yaw: 0.0,
+            pitchAdd: 0.0,
+            zoom: 1.0,
+            pan: .zero
+        )
+        XCTAssertEqual(hit3DWall?.id, todayCell.id)
+
+        // Rotated 3D camera (yaw = +2.1 rad, pitchAdd = +0.18, zoom = 1.6, pan = (24, -12)): hit frontmost cell's roof
+        let yawRot = 2.1
+        let pitchRot = 0.18
+        let zoomRot: CGFloat = 1.6
+        let panRot = CGPoint(x: 24, y: -12)
+        let rotGeom = HeatmapLayoutGeometry(
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            cells: cells,
+            yaw: yawRot,
+            pitchAdd: pitchRot,
+            zoom: zoomRot,
+            pan: panRot
+        )
+        let frontMost = try XCTUnwrap(cells.max(by: {
+            rotGeom.rotatedDepth(week: $0.week, day: $0.dayOfWeek) < rotGeom.rotatedDepth(week: $1.week, day: $1.dayOfWeek)
+        }))
+        let frontBase = rotGeom.isoCenter(week: frontMost.week, day: frontMost.dayOfWeek)
+        let frontRoof = CGPoint(x: frontBase.x, y: frontBase.y - rotGeom.tierHeight(frontMost.tier))
+        let hitRotated = HeatmapProjection.hitTest(
+            point: frontRoof,
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 1.0,
+            yaw: yawRot,
+            pitchAdd: pitchRot,
+            zoom: zoomRot,
+            pan: panRot
+        )
+        XCTAssertEqual(hitRotated?.id, frontMost.id)
+
+        // Out-of-bounds / NaN hit queries safely return nil
+        XCTAssertNil(HeatmapProjection.hitTest(
+            point: CGPoint(x: -500, y: -500),
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 1.0,
+            yaw: 0,
+            pitchAdd: 0,
+            zoom: 1.0,
+            pan: .zero
+        ))
+        XCTAssertNil(HeatmapProjection.hitTest(
+            point: CGPoint(x: CGFloat.nan, y: 100),
+            cells: cells,
+            size: canvasSize,
+            weekCount: 10,
+            compact: false,
+            progress: 1.0,
+            yaw: 0,
+            pitchAdd: 0,
+            zoom: 1.0,
+            pan: .zero
+        ))
+    }
+
+    // MARK: - Adversarial Reviewer Regression Suite (Wildcards, Hard-Cap Compaction, Currency Parser, TCC Guards)
+
+    func testPricingCatalogWildcardGlobPrecedenceAndInvalidJSONRecovery() async throws {
+        defer { PricingCatalog.resetOverrides() }
+        PricingCatalog.resetOverrides()
+
+        let wildcardJSON = """
+        {
+          "models": {
+            "*": { "inputPerMillion": 1.0, "outputPerMillion": 2.0 },
+            "claude-*": { "inputPerMillion": 2.5, "outputPerMillion": 10.0 },
+            "claude-sonnet-*": { "inputPerMillion": 4.0, "outputPerMillion": 20.0 },
+            "claude-sonnet-4-5": { "inputPerMillion": 9.5, "outputPerMillion": 35.0 },
+            "*-flash": { "inputPerMillion": 0.4, "outputPerMillion": 2.2 },
+            "gemini-*-pro": { "inputPerMillion": 2.75, "outputPerMillion": 14.0 },
+            "*haiku*": { "inputPerMillion": 0.75, "outputPerMillion": 3.5 }
+          }
+        }
+        """
+        let parsed = try XCTUnwrap(PricingCatalog.parseOverridesData(Data(wildcardJSON.utf8)))
+        PricingCatalog.applyParsedOverrides(parsed)
+
+        // 1. Exact non-wildcard beats prefix wildcard
+        XCTAssertEqual(PricingCatalog.pricing(for: "claude-sonnet-4-5-20250929").inputPerMillion, 9.5, accuracy: 0.0001)
+        // 2. Specific prefix wildcard ("claude-sonnet-*") beats broader ("claude-*") and catch-all ("*")
+        XCTAssertEqual(PricingCatalog.pricing(for: "claude-sonnet-4-7").inputPerMillion, 4.0, accuracy: 0.0001)
+        // 3. Substring wildcard ("*haiku*") has 5 literal chars vs "claude-*" (7 literal chars); verify non-claude haiku slug & claude-opus
+        XCTAssertEqual(PricingCatalog.pricing(for: "anthropic-haiku-next").inputPerMillion, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(PricingCatalog.pricing(for: "claude-opus-4-7").inputPerMillion, 2.5, accuracy: 0.0001)
+        // 4. Suffix wildcard ("*-flash") matches "gemini-3-flash" but NOT "gemini-3-flash-lite"
+        XCTAssertEqual(PricingCatalog.pricing(for: "gemini-3-flash").inputPerMillion, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(PricingCatalog.pricing(for: "gemini-3-flash-lite").inputPerMillion, 1.0, accuracy: 0.0001)
+        // 5. Infix wildcard ("gemini-*-pro")
+        XCTAssertEqual(PricingCatalog.pricing(for: "models/gemini-4-pro").inputPerMillion, 2.75, accuracy: 0.0001)
+        // 6. Synthetic placeholder always remains $0.00 even under "*" catch-all
+        XCTAssertEqual(PricingCatalog.pricing(for: "<synthetic>").inputPerMillion, 0.0, accuracy: 0.0001)
+
+        PricingCatalog.resetOverrides()
+
+        // 7. Rapid valid override -> corrupt/invalid JSON + concurrent new JSONL turn -> clean revert & re-index
+        try await withClearedQuotaEnvAsync {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-ov-corrupt-\(UUID().uuidString)", isDirectory: true)
+            let projDir = tmpDir.appendingPathComponent(".claude/projects/-Users-alice-Developer-milkit", isDirectory: true)
+            let appSupport = tmpDir.appendingPathComponent("AppSupport", isDirectory: true)
+            try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+            defer {
+                PricingCatalog.resetOverrides()
+                try? FileManager.default.removeItem(at: tmpDir)
+            }
+
+            let iso = ISO8601DateFormatter().string(from: Date())
+            let jsonlURL = projDir.appendingPathComponent("live.jsonl")
+            let turn1 = """
+            {"type":"assistant","requestId":"r1","sessionId":"s1","timestamp":"\(iso)","message":{"id":"m1","model":"claude-sonnet-4-7","usage":{"input_tokens":1000000,"output_tokens":0}}}
+            """ + "\n"
+            try turn1.write(to: jsonlURL, atomically: true, encoding: .utf8)
+
+            let overridesURL = appSupport.appendingPathComponent("pricing_overrides.json")
+            try """
+            {"models":{"claude-sonnet-*":{"inputPerMillion":8.0,"outputPerMillion":20.0}}}
+            """.write(to: overridesURL, atomically: true, encoding: .utf8)
+
+            let engine = try UsageEngine(home: tmpDir, dbURL: appSupport.appendingPathComponent("usage.sqlite"), overridesURL: overridesURL)
+            await engine.refreshNow()
+            let rawS1 = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 1)
+            let s1 = try XCTUnwrap(rawS1)
+            XCTAssertEqual(s1.snapshot.today.costUSD, 8.0, accuracy: 0.001)
+
+            // Overwrite pricing_overrides.json with corrupt mid-save JSON AND append a 2nd 1M input turn
+            try "{ broken json".write(to: overridesURL, atomically: true, encoding: .utf8)
+            let turn2 = """
+            {"type":"assistant","requestId":"r2","sessionId":"s1","timestamp":"\(iso)","message":{"id":"m2","model":"claude-sonnet-4-7","usage":{"input_tokens":1000000,"output_tokens":0}}}
+            """ + "\n"
+            try (turn1 + turn2).write(to: jsonlURL, atomically: true, encoding: .utf8)
+
+            await engine.refreshNow()
+            XCTAssertEqual(PricingCatalog.activeOverrideCount, 0)
+            let rawS2 = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 2)
+            let s2 = try XCTUnwrap(rawS2)
+            // Built-in claude-sonnet rate is $3.00/1M -> 2 turns * 1M = $6.00 exact (zero $8.00 + $3.00 mixing!)
+            XCTAssertEqual(s2.snapshot.today.costUSD, 6.0, accuracy: 0.001)
+        }
+    }
+
+    func testColdDedupeCompactionSecondaryHardCapProtectsActiveStreamingFilesAndPreservesCube() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milkit-hardcap-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(atPath: tmp.path + "-wal")
+            try? FileManager.default.removeItem(atPath: tmp.path + "-shm")
+        }
+
+        let store = try RollupStore(dbURL: tmp)
+        let now = Self.fixedNow
+        let cal = Self.localGregorianCalendar
+        let todayStart = cal.startOfDay(for: now)
+
+        // 15 days old: newer than 45-day primary retention (so step 1 deletes 0), older than 7-day hard-cap guard!
+        let day15Date = cal.date(byAdding: .day, value: -15, to: todayStart)!
+        let day15Key = LocalDateFormatting.dayAndHour(from: day15Date).day
+        let day15MtimeNs = Int64(day15Date.timeIntervalSince1970) * 1_000_000_000
+
+        let day10Date = cal.date(byAdding: .day, value: -10, to: todayStart)!
+        let day10Key = LocalDateFormatting.dayAndHour(from: day10Date).day
+        let todayMtimeNs = Int64(todayStart.timeIntervalSince1970) * 1_000_000_000
+
+        // A. 1,050 turns in a cold file untouched for 15 days ($1.00 each = $1,050.00)
+        let coldCursor = FileCursor(path: "/tmp/bulk-cold.jsonl", inode: 501, byteOffset: 90_000, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: day15MtimeNs)
+        let coldRecords = (0..<1_050).map { i in
+            UsageRecord(
+                dedupeKey: "cc:bulk:\(i)", day: day15Key, hour: 10,
+                provider: "claude", source: "claude-code", model: "claude-sonnet-4-5",
+                project: "milkit", sessionId: "cc:bulk-cold-sess",
+                inputTokens: 100_000, outputTokens: 20_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+                costUSD: 1.00, cacheSavedUSD: 0, isEstimated: false
+            )
+        }
+        try store.saveBatch(records: coldRecords, cursor: coldCursor)
+
+        // B. Active file modified TODAY containing a 10-day-old turn ($3.00) that will receive a streaming update ($5.00)
+        let activeFileCursor = FileCursor(path: "/tmp/active-today.jsonl", inode: 502, byteOffset: 4_000, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: todayMtimeNs)
+        let activeOldTurnChunk1 = UsageRecord(
+            dedupeKey: "cc:active-file:stream1", day: day10Key, hour: 12,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:older-subsession",
+            inputTokens: 200_000, outputTokens: 40_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 3.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        try store.saveBatch(records: [activeOldTurnChunk1], cursor: activeFileCursor)
+
+        XCTAssertEqual(store.dedupeRowCount(), 1_051)
+        let preTotal = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+            .dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(preTotal, 1_053.00, accuracy: 0.001)
+
+        // Trigger secondary hard-cap (retentionDays = 45 deletes 0; maxRetainedRows = 1_000 triggers secondary cap!)
+        let deleted = try store.compactColdDedupeState(now: now, retentionDays: 45, maxRetainedRows: 1_000)
+        XCTAssertEqual(deleted, 1_050)
+        XCTAssertEqual(store.dedupeRowCount(), 1, "Active file's row must be preserved across secondary hard-cap compaction")
+        XCTAssertEqual(store.cursor(for: "/tmp/bulk-cold.jsonl")?.prunedThroughDay, day15Key)
+        XCTAssertEqual(store.cursor(for: "/tmp/active-today.jsonl")?.prunedThroughDay, "")
+
+        // Streaming chunk 2 on active file (+$2.00 delta) MUST NOT be dropped!
+        let activeOldTurnChunk2 = UsageRecord(
+            dedupeKey: "cc:active-file:stream1", day: day10Key, hour: 12,
+            provider: "claude", source: "claude-code", model: "claude-opus-4-7",
+            project: "milkit", sessionId: "cc:older-subsession",
+            inputTokens: 200_000, outputTokens: 120_000, cacheReadTokens: 0, cacheCreateTokens: 0,
+            costUSD: 5.00, cacheSavedUSD: 0, isEstimated: false
+        )
+        let streamDelta = try store.saveBatch(records: [activeOldTurnChunk2], cursor: activeFileCursor)
+        XCTAssertEqual(streamDelta.costUSD, 2.00, accuracy: 0.0001)
+
+        // Inode reset re-read on cold file must not double-count any of the 1,050 pruned turns
+        let copiedColdCursor = FileCursor(path: "/tmp/bulk-cold.jsonl", inode: 999, byteOffset: 90_000, lastStepIdx: -1, lastGenIdx: -1, mtimeNs: todayMtimeNs)
+        let copyDelta = try store.saveBatch(records: coldRecords, cursor: copiedColdCursor)
+        XCTAssertTrue(copyDelta.isEmpty)
+
+        let postTotal = store.buildSnapshot(providerFilter: .all, rangeDays: 365, quotas: [], ingestion: .idle, now: now)
+            .dailySeries.reduce(0.0) { $0 + $1.costUSD }
+        XCTAssertEqual(postTotal, 1_055.00, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testSubscriptionPlanCurrencyParserEmptySnapshotAndHotKeyRecordingPause() {
+        // 1. Currency parser edge cases (US thousands commas, European decimals, symbols, invalid strings)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount(""), 0.0)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("  $  "), 0.0)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("$200"), 200.0)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("1,000"), 1_000.0)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("$1,200.50"), 1_200.50)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("1.200,50"), 1_200.50)
+        XCTAssertEqual(SubscriptionPlanCosts.parseUserAmount("19,99"), 19.99)
+        XCTAssertNil(SubscriptionPlanCosts.parseUserAmount("not-a-number"))
+
+        // 2. Empty snapshot & partial-provider filter isolation
+        let partialPlans = SubscriptionPlanCosts(claudeMonthlyUSD: 200, codexMonthlyUSD: 0, antigravityMonthlyUSD: 0)
+        let emptyAllROI = SubscriptionROISummary.compute(
+            snapshot: .empty,
+            rangeDays: 30,
+            providerFilter: .all,
+            plans: partialPlans
+        )
+        XCTAssertTrue(emptyAllROI.hasConfiguredPlan)
+        XCTAssertEqual(emptyAllROI.roiMultiplier, 0.0)
+        XCTAssertEqual(emptyAllROI.netValueExtractedUSD, -200.0)
+        XCTAssertEqual(emptyAllROI.breakEvenProgress, 0.0)
+
+        let unconfiguredCodexFilterROI = SubscriptionROISummary.compute(
+            snapshot: .empty,
+            rangeDays: 30,
+            providerFilter: .codex,
+            plans: partialPlans
+        )
+        XCTAssertFalse(unconfiguredCodexFilterROI.hasConfiguredPlan)
+        XCTAssertNil(unconfiguredCodexFilterROI.roiMultiplier)
+
+        // 3. Hotkey recording pause flag triggers AppDelegate re-evaluation callback cleanly
+        let suiteName = "io.github.stankela16.milkit.tests.hkrec.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let state = AppState(userDefaults: ud, launchAtLoginController: MockLaunchAtLoginController())
+        var callbacks = 0
+        state.onGlobalHotKeyChanged = { callbacks += 1 }
+        state.isRecordingGlobalHotKey = true
+        XCTAssertEqual(callbacks, 1)
+        state.isRecordingGlobalHotKey = false
+        XCTAssertEqual(callbacks, 2)
+    }
+
+    func testCustomFolderLibraryTCCGuardsAndWatchRootReconciliation() async throws {
+        try await withClearedQuotaEnvAsync {
+            let tmpRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("milkit-tcc-guard-\(UUID().uuidString)", isDirectory: true)
+            let homeDir = tmpRoot.appendingPathComponent("home", isDirectory: true)
+            let libDir = homeDir.appendingPathComponent("Library", isDirectory: true)
+            let appSupDir = libDir.appendingPathComponent("Application Support", isDirectory: true)
+            let milkitDir = appSupDir.appendingPathComponent("Milkit", isDirectory: true)
+            let milkitSubDir = milkitDir.appendingPathComponent("nested", isDirectory: true)
+            let docsArchiveDir = homeDir.appendingPathComponent("Documents/ai-logs-backup", isDirectory: true)
+            try FileManager.default.createDirectory(at: milkitSubDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: docsArchiveDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(libDir, home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(appSupDir, home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(milkitDir, home: homeDir))
+            XCTAssertNil(UsageEngine.validateCustomDataDirectory(milkitSubDir, home: homeDir))
+            XCTAssertNotNil(UsageEngine.validateCustomDataDirectory(docsArchiveDir, home: homeDir))
+
+            // Verify reconcileWatchPathsIfNeeded() auto-discovers & scans newly installed tool dirs
+            let engine = try UsageEngine(home: homeDir, dbURL: milkitDir.appendingPathComponent("usage.sqlite"))
+            await engine.start { _, _, _, _, _ in }
+            let initialWatched = await engine.watchedPathsForTesting()
+            XCTAssertTrue(initialWatched.isEmpty)
+
+            let claudeProj = homeDir.appendingPathComponent(".claude/projects/-Users-alice-Developer-milkit", isDirectory: true)
+            try FileManager.default.createDirectory(at: claudeProj, withIntermediateDirectories: true)
+            let iso = ISO8601DateFormatter().string(from: Date())
+            try """
+            {"type":"assistant","requestId":"rec-1","sessionId":"rec-s1","timestamp":"\(iso)","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000000,"output_tokens":0}}}
+            """.appending("\n").write(to: claudeProj.appendingPathComponent("s.jsonl"), atomically: true, encoding: .utf8)
+
+            await engine.reconcileWatchPathsIfNeeded()
+            let updatedWatched = await engine.watchedPathsForTesting()
+            XCTAssertFalse(updatedWatched.isEmpty)
+            let rawSnap = await engine.updateQuery(provider: .all, rangeDays: 7, generation: 1)
+            let snap = try XCTUnwrap(rawSnap)
+            XCTAssertEqual(snap.snapshot.today.costUSD, 3.00, accuracy: 0.001)
+        }
     }
 }

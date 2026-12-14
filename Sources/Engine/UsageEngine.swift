@@ -7,11 +7,16 @@ import os
 public actor UsageEngine {
     private let logger = Logger(subsystem: "io.github.stankela16.milkit", category: "UsageEngine")
     private let home: URL
+    private let overridesURL: URL
     private let store: RollupStore
+    private var customDataDirectories: [URL]
     private var projectMap: [String: String] = [:]
     private var lastSummaryFingerprint: UInt64 = 0
     private var watcher: FSEventsWatcher?
+    private var activeWatchPaths: [String] = []
     private var claudeQuotaWatcher: SingleFileRenameWatcher?
+    private var overridesWatcher: SingleFileRenameWatcher?
+    private var lastCompactionTimestamp: CFAbsoluteTime?
     private var onSnapshot: (@Sendable (
         _ dashboard: UsageSnapshot,
         _ widget: UsageSnapshot,
@@ -29,6 +34,7 @@ public actor UsageEngine {
     private var pendingPaths = Set<String>()
     private var pendingQuotaRefresh = false
     private var pendingProjectMapReload = false
+    private var pendingPricingReload = false
     private var firstPendingTimestamp: CFAbsoluteTime?
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
     private var scanGeneration: UInt64 = 0
@@ -38,17 +44,22 @@ public actor UsageEngine {
         debounceTask?.cancel()
     }
 
-    public init() throws {
+    public init(customDataDirectories: [URL] = []) throws {
         let resolvedHome = RealHomeResolver.homeDirectory
         let dbURL = resolvedHome
             .appendingPathComponent("Library/Application Support/Milkit", isDirectory: true)
             .appendingPathComponent("usage_rollup.sqlite")
-        try self.init(home: resolvedHome, dbURL: dbURL)
+        try self.init(home: resolvedHome, dbURL: dbURL, customDataDirectories: customDataDirectories)
     }
 
-    internal init(home: URL, dbURL: URL) throws {
+    internal init(home: URL, dbURL: URL, overridesURL: URL? = nil, customDataDirectories: [URL] = []) throws {
         self.home = home
-        self.store = try RollupStore(dbURL: dbURL)
+        let resolvedOverridesURL = overridesURL
+            ?? dbURL.deletingLastPathComponent().appendingPathComponent("pricing_overrides.json")
+        self.overridesURL = resolvedOverridesURL
+        self.customDataDirectories = Self.sanitizeCustomDataDirectories(customDataDirectories, home: home)
+        PricingCatalog.reloadOverrides(from: resolvedOverridesURL)
+        self.store = try RollupStore(dbURL: dbURL, pricingFingerprint: PricingCatalog.currentFingerprint)
     }
 
     public func start(
@@ -131,11 +142,46 @@ public actor UsageEngine {
     }
 
     public func reloadForMidnightRollover() {
+        refreshWatchersIfNeeded()
         emitCurrentSnapshots(spendDelta: nil)
     }
 
     public func refreshNow() async {
         await runFullIncrementalScan(fullProgressEmit: false)
+    }
+
+    /// Lightweight drift check (~10 stat calls) that re-arms FSEvents and scans only if brand-new watch directories appeared.
+    public func reconcileWatchPathsIfNeeded() async {
+        let before = Set(activeWatchPaths)
+        refreshWatchersIfNeeded()
+        let after = Set(activeWatchPaths)
+        if !after.subtracting(before).isEmpty {
+            await runFullIncrementalScan(fullProgressEmit: false)
+        }
+    }
+
+    public func setCustomDataDirectories(_ urls: [URL]) async {
+        let sanitized = Self.sanitizeCustomDataDirectories(urls, home: home)
+        let oldSet = Set(customDataDirectories.map(\.path))
+        let newSet = Set(sanitized.map(\.path))
+        guard oldSet != newSet else { return }
+        let removedAny = !oldSet.subtracting(newSet).isEmpty
+        self.customDataDirectories = sanitized
+        refreshWatchersIfNeeded()
+        if removedAny {
+            await rebuildIndex()
+        } else {
+            await runFullIncrementalScan(fullProgressEmit: false)
+        }
+    }
+
+    internal func watchedPathsForTesting() -> [String] {
+        activeWatchPaths
+    }
+
+    @discardableResult
+    internal func compactHistoryForTesting(now: Date = Date(), retentionDays: Int = 45) -> Int {
+        (try? store.compactColdDedupeState(now: now, retentionDays: retentionDays)) ?? 0
     }
 
     public func rebuildIndex() async {
@@ -146,8 +192,11 @@ public actor UsageEngine {
         pendingPaths.removeAll()
         pendingQuotaRefresh = false
         pendingProjectMapReload = false
+        pendingPricingReload = false
         do {
+            PricingCatalog.reloadOverrides(from: overridesURL)
             try store.resetAll()
+            _ = try? store.syncPricingFingerprint(PricingCatalog.currentFingerprint)
             await runFullIncrementalScan(fullProgressEmit: true)
         } catch {
             logger.error("Failed to reset rollup index: \(error.localizedDescription)")
@@ -185,20 +234,11 @@ public actor UsageEngine {
     private func startWatcher() {
         watcher?.stop()
         watcher = nil
+        activeWatchPaths = []
         claudeQuotaWatcher?.stop()
         claudeQuotaWatcher = nil
-
-        let watchPaths = Self.discoverWatchPaths(home: home)
-        if !watchPaths.isEmpty {
-            let fsWatcher = FSEventsWatcher(paths: watchPaths, latency: 0.55) { [weak self] changedPaths in
-                guard let self else { return }
-                let relevant = changedPaths.filter { Self.isRelevantEventPath($0) }
-                guard !relevant.isEmpty else { return }
-                Task { await self.enqueueChangedPaths(relevant) }
-            }
-            fsWatcher.start()
-            watcher = fsWatcher
-        }
+        overridesWatcher?.stop()
+        overridesWatcher = nil
 
         // Watch ~/.claude.json via rename-aware DispatchSource (never watch ~ via FSEvents)
         let claudeJsonPath = home.appendingPathComponent(".claude.json").standardizedFileURL.path
@@ -208,12 +248,56 @@ public actor UsageEngine {
         }
         quotaWatcher.start()
         claudeQuotaWatcher = quotaWatcher
+
+        // Watch offline pricing_overrides.json (watches dedicated parent dir while missing and notifies on delete)
+        let ovPath = overridesURL.standardizedFileURL.path
+        let ovWatcher = SingleFileRenameWatcher(
+            path: ovPath,
+            notifyOnFinalDelete: true,
+            watchParentWhenMissing: true
+        ) { [weak self] changedPath in
+            guard let self else { return }
+            Task { await self.enqueueChangedPaths([changedPath]) }
+        }
+        ovWatcher.start()
+        overridesWatcher = ovWatcher
+
+        refreshWatchersIfNeeded()
+    }
+
+    /// Re-evaluates watch roots dynamically so newly installed tools, newly created Antigravity profiles,
+    /// or updated custom data folders arm FSEvents immediately without restarting Milkit.
+    private func refreshWatchersIfNeeded() {
+        let extraRootPaths = customDataDirectories.map(\.path)
+        let discovered = Self.discoverWatchPaths(home: home, extraRoots: customDataDirectories)
+        if discovered != activeWatchPaths {
+            watcher?.stop()
+            watcher = nil
+            activeWatchPaths = discovered
+            if !discovered.isEmpty {
+                let fsWatcher = FSEventsWatcher(paths: discovered, latency: 0.55) { [weak self] changedPaths in
+                    guard let self else { return }
+                    let relevant = changedPaths.filter { Self.isRelevantEventPath($0, extraRootPaths: extraRootPaths) }
+                    guard !relevant.isEmpty else { return }
+                    Task { await self.enqueueChangedPaths(relevant) }
+                }
+                fsWatcher.start()
+                watcher = fsWatcher
+            }
+        }
+        claudeQuotaWatcher?.rearmIfIdle()
+        overridesWatcher?.rearmIfIdle()
     }
 
     private func enqueueChangedPaths(_ paths: [String]) {
         var accepted = false
+        let ovStdPath = overridesURL.standardizedFileURL.path
         for raw in paths {
-            if raw.hasSuffix(".claude.json") || raw.contains(".quota_cache") {
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            if std == ovStdPath || raw.hasSuffix("/pricing_overrides.json") {
+                pendingPricingReload = true
+                accepted = true
+            } else if raw.hasSuffix(".claude.json") || raw.contains(".quota_cache") {
                 pendingQuotaRefresh = true
                 accepted = true
             } else if raw.hasSuffix("conversation_summaries.db") || raw.hasSuffix("conversation_summaries.db-wal") {
@@ -256,13 +340,29 @@ public actor UsageEngine {
         let paths = pendingPaths
         let refreshQuotas = pendingQuotaRefresh
         let reloadMap = pendingProjectMapReload
+        let reloadPricing = pendingPricingReload
         pendingPaths.removeAll()
         pendingQuotaRefresh = false
         pendingProjectMapReload = false
+        pendingPricingReload = false
         firstPendingTimestamp = nil
         debounceTask = nil
 
-        guard !paths.isEmpty || refreshQuotas || reloadMap else { return }
+        guard !paths.isEmpty || refreshQuotas || reloadMap || reloadPricing else { return }
+        if reloadPricing {
+            PricingCatalog.reloadOverrides(from: overridesURL)
+            do {
+                if try store.syncPricingFingerprint(PricingCatalog.currentFingerprint) {
+                    await runFullIncrementalScan(fullProgressEmit: true)
+                    return
+                }
+                emitCurrentSnapshots(spendDelta: nil)
+            } catch {
+                logger.error("Failed syncing pricing fingerprint: \(error.localizedDescription)")
+                pendingPricingReload = true
+                return
+            }
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
 
         var anyChanged = false
@@ -273,20 +373,23 @@ public actor UsageEngine {
             anyChanged = true
         }
 
-        let claudeRawRoot = RealHomeResolver.claudeConfigDirectory
+        let claudeCfg = RealHomeResolver.claudeConfigDirectory(home: home)
+        let claudeRawRoot = claudeCfg
             .appendingPathComponent("projects")
             .standardizedFileURL.path
-        let claudeRoot = RealHomeResolver.claudeConfigDirectory
+        let claudeRoot = claudeCfg
             .appendingPathComponent("projects")
             .resolvingSymlinksInPath()
             .standardizedFileURL.path
-        let codexRawRoot = RealHomeResolver.codexHomeDirectory
+        let codexCfg = RealHomeResolver.codexHomeDirectory(home: home)
+        let codexRawRoot = codexCfg
             .appendingPathComponent("sessions")
             .standardizedFileURL.path
-        let codexRoot = RealHomeResolver.codexHomeDirectory
+        let codexRoot = codexCfg
             .appendingPathComponent("sessions")
             .resolvingSymlinksInPath()
             .standardizedFileURL.path
+        let extraRootPaths = customDataDirectories.map(\.path)
 
         for rawPath in paths {
             autoreleasepool {
@@ -294,17 +397,30 @@ public actor UsageEngine {
                 let url = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
                 let path = url.path
 
-                let isClaude = rawStdPath.hasSuffix(".jsonl") && (
+                let underCustomRoot = extraRootPaths.contains { root in
+                    path == root || path.hasPrefix(root + "/") || rawStdPath == root || rawStdPath.hasPrefix(root + "/")
+                }
+
+                var isClaude = rawStdPath.hasSuffix(".jsonl") && (
                     path.hasPrefix(claudeRoot + "/") || path == claudeRoot ||
                     rawStdPath.hasPrefix(claudeRoot + "/") || rawStdPath.hasPrefix(claudeRawRoot + "/")
                 )
-                let isCodex = !isClaude && rawStdPath.hasSuffix(".jsonl") && (
+                var isCodex = !isClaude && rawStdPath.hasSuffix(".jsonl") && (
                     path.hasPrefix(codexRoot + "/") || path == codexRoot ||
                     rawStdPath.hasPrefix(codexRoot + "/") || rawStdPath.hasPrefix(codexRawRoot + "/")
                 )
-                let isAgy = rawStdPath.hasSuffix(".db") && (
+                var isAgy = rawStdPath.hasSuffix(".db") && (
                     path.contains("/conversations/") || rawStdPath.contains("/conversations/")
                 )
+
+                if underCustomRoot && !isClaude && !isCodex && !isAgy {
+                    switch Self.classifyCustomSourceFile(url) {
+                    case .claude: isClaude = true
+                    case .codex: isCodex = true
+                    case .agy: isAgy = true
+                    case nil: break
+                    }
+                }
 
                 if isClaude {
                     sawClaudeDelta = true
@@ -357,6 +473,7 @@ public actor UsageEngine {
         if sawClaudeDelta {
             claudeQuotaWatcher?.rearmIfIdle()
         }
+        refreshWatchersIfNeeded()
 
         guard anyChanged || refreshQuotas else { return }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -388,9 +505,24 @@ public actor UsageEngine {
         }
         let t0 = CFAbsoluteTimeGetCurrent()
 
+        // Sync offline pricing overrides & catalog fingerprint before scanning
+        PricingCatalog.reloadOverrides(from: overridesURL)
+        do {
+            _ = try store.syncPricingFingerprint(PricingCatalog.currentFingerprint)
+        } catch {
+            logger.error("Failed syncing pricing fingerprint before scan: \(error.localizedDescription)")
+            return
+        }
+
+        // Re-arm FSEvents dynamically if newly created provider/profile directories appeared since launch
+        refreshWatchersIfNeeded()
+
         var anyChanged = reloadProjectMapAndReattributeIfNeeded(forceReload: true, forceReattribute: true)
 
-        let (merged, claudeCount, codexCount, agyCount) = Self.discoverSourcesSorted(home: home)
+        let (merged, claudeCount, codexCount, agyCount) = Self.discoverSourcesSorted(
+            home: home,
+            extraRoots: customDataDirectories
+        )
         let totalCount = merged.count
         var processed = 0
 
@@ -462,10 +594,106 @@ public actor UsageEngine {
 
         guard myGeneration == scanGeneration else { return }
         _ = anyChanged
+
+        // Periodic bounded compaction of cold historical dedupe_state rows (at most once every 6 hours)
+        let nowTs = CFAbsoluteTimeGetCurrent()
+        if lastCompactionTimestamp == nil || (nowTs - (lastCompactionTimestamp ?? 0)) >= 21_600 {
+            lastCompactionTimestamp = nowTs
+            _ = try? store.compactColdDedupeState()
+        }
+
+        refreshWatchersIfNeeded()
         emitIfNeeded(force: true)
     }
 
     // MARK: - Discovery Helpers (Nonisolated, Single C stat() Per File)
+
+    private enum CustomSourceKind: Sendable {
+        case claude
+        case codex
+        case agy(source: String)
+    }
+
+    /// Validates a user-supplied extra watch/data directory, rejecting overly broad system/home roots.
+    public static nonisolated func validateCustomDataDirectory(
+        _ rawURL: URL,
+        home: URL = RealHomeResolver.homeDirectory
+    ) -> URL? {
+        var isDir: ObjCBool = false
+        let canonical = rawURL.resolvingSymlinksInPath().standardizedFileURL
+        guard FileManager.default.fileExists(atPath: canonical.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return nil
+        }
+        let canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL.path
+        let userLibrary = canonicalHome + "/Library"
+        let userAppSupport = userLibrary + "/Application Support"
+        let milkitAppSupport = userAppSupport + "/Milkit"
+        let forbiddenExact: Set<String> = [
+            "/", "/Users", "/System", "/Library", "/Applications", "/Volumes",
+            "/private", "/var", "/tmp", "/private/tmp", "/private/var", "/dev",
+            "/etc", "/private/etc", "/cores",
+            "/System/Volumes", "/System/Volumes/Data", "/System/Volumes/Data/Users",
+            canonicalHome, userLibrary, userAppSupport, milkitAppSupport
+        ]
+        if forbiddenExact.contains(canonical.path)
+            || canonical.path.hasPrefix("/dev/")
+            || canonical.path.hasPrefix("/System/Library/")
+            || canonical.path.hasPrefix(milkitAppSupport + "/") {
+            return nil
+        }
+        return canonical
+    }
+
+    internal static nonisolated func sanitizeCustomDataDirectories(_ urls: [URL], home: URL) -> [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        for url in urls {
+            guard let valid = validateCustomDataDirectory(url, home: home) else { continue }
+            if seen.insert(valid.path).inserted {
+                result.append(valid)
+            }
+        }
+        return result
+    }
+
+    private static nonisolated func classifyCustomSourceFile(_ url: URL) -> CustomSourceKind? {
+        let ext = url.pathExtension.lowercased()
+        let path = url.path
+        if ext == "db" {
+            if path.contains("/conversations/") || url.deletingLastPathComponent().lastPathComponent == "conversations" {
+                return .agy(source: sourceName(forAntigravityPath: path))
+            }
+            return nil
+        }
+        guard ext == "jsonl" else { return nil }
+        let name = url.lastPathComponent
+        if name.hasPrefix("rollout-") || path.contains("/sessions/") {
+            return .codex
+        }
+        if path.contains("/projects/") {
+            return .claude
+        }
+
+        // Fast 8 KB read-only regular-file head probe for flat custom log folders
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0,
+              let fp = fopen(path, "rb") else {
+            return nil
+        }
+        defer { fclose(fp) }
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let n = fread(&buf, 1, buf.count, fp)
+        guard n > 0 else { return nil }
+        let snippet = String(decoding: buf.prefix(n), as: UTF8.self)
+        if snippet.contains("\"session_meta\"") || snippet.contains("\"token_count\"") || snippet.contains("\"turn_context\"") {
+            return .codex
+        }
+        if snippet.contains("\"assistant\"") || snippet.contains("\"requestId\"") || snippet.contains("\"cache_read_input_tokens\"") {
+            return .claude
+        }
+        return nil
+    }
 
     private enum DiscoveredSource: Sendable {
         case claude(url: URL, mtimeSec: Int64)
@@ -479,16 +707,20 @@ public actor UsageEngine {
         }
     }
 
-    private static nonisolated func discoverSourcesSorted(home: URL) -> ([DiscoveredSource], Int, Int, Int) {
+    private static nonisolated func discoverSourcesSorted(
+        home: URL,
+        extraRoots: [URL] = []
+    ) -> ([DiscoveredSource], Int, Int, Int) {
         let fm = FileManager.default
         var items: [DiscoveredSource] = []
+        var seenPaths = Set<String>()
         var claudeCount = 0
         var codexCount = 0
         var agyCount = 0
 
         let canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL
 
-        let claudeRoot = RealHomeResolver.claudeConfigDirectory
+        let claudeRoot = RealHomeResolver.claudeConfigDirectory(home: home)
             .appendingPathComponent("projects")
             .resolvingSymlinksInPath()
             .standardizedFileURL
@@ -500,13 +732,15 @@ public actor UsageEngine {
             while let obj = enumerator.nextObject() {
                 if let rawURL = obj as? URL, rawURL.pathExtension == "jsonl" {
                     let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
-                    items.append(.claude(url: url, mtimeSec: fastMtimeSec(url.path)))
-                    claudeCount += 1
+                    if seenPaths.insert(url.path).inserted {
+                        items.append(.claude(url: url, mtimeSec: fastMtimeSec(url.path)))
+                        claudeCount += 1
+                    }
                 }
             }
         }
 
-        let codexRoot = RealHomeResolver.codexHomeDirectory
+        let codexRoot = RealHomeResolver.codexHomeDirectory(home: home)
             .appendingPathComponent("sessions")
             .resolvingSymlinksInPath()
             .standardizedFileURL
@@ -518,8 +752,10 @@ public actor UsageEngine {
             while let obj = enumerator.nextObject() {
                 if let rawURL = obj as? URL, rawURL.pathExtension == "jsonl" {
                     let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
-                    items.append(.codex(url: url, mtimeSec: fastMtimeSec(url.path)))
-                    codexCount += 1
+                    if seenPaths.insert(url.path).inserted {
+                        items.append(.codex(url: url, mtimeSec: fastMtimeSec(url.path)))
+                        codexCount += 1
+                    }
                 }
             }
         }
@@ -540,8 +776,10 @@ public actor UsageEngine {
                     if let dbs = try? fm.contentsOfDirectory(at: convDir, includingPropertiesForKeys: nil) {
                         for rawDB in dbs where rawDB.pathExtension == "db" {
                             let db = rawDB.resolvingSymlinksInPath().standardizedFileURL
-                            items.append(.agy(url: db, source: "agy-\(pname)", mtimeSec: fastDBMtimeSec(db.path)))
-                            agyCount += 1
+                            if seenPaths.insert(db.path).inserted {
+                                items.append(.agy(url: db, source: "agy-\(pname)", mtimeSec: fastDBMtimeSec(db.path)))
+                                agyCount += 1
+                            }
                         }
                     }
                 }
@@ -556,7 +794,37 @@ public actor UsageEngine {
             if let dbs = try? fm.contentsOfDirectory(at: convDir, includingPropertiesForKeys: nil) {
                 for rawDB in dbs where rawDB.pathExtension == "db" {
                     let db = rawDB.resolvingSymlinksInPath().standardizedFileURL
-                    items.append(.agy(url: db, source: "agy-default", mtimeSec: fastDBMtimeSec(db.path)))
+                    if seenPaths.insert(db.path).inserted {
+                        items.append(.agy(url: db, source: "agy-default", mtimeSec: fastDBMtimeSec(db.path)))
+                        agyCount += 1
+                    }
+                }
+            }
+        }
+
+        for extraRoot in extraRoots {
+            guard let enumerator = fm.enumerator(
+                at: extraRoot,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            while let obj = enumerator.nextObject() {
+                guard let rawURL = obj as? URL else { continue }
+                let ext = rawURL.pathExtension.lowercased()
+                guard ext == "jsonl" || ext == "db" else { continue }
+                let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
+                guard !seenPaths.contains(url.path),
+                      let kind = classifyCustomSourceFile(url) else { continue }
+                seenPaths.insert(url.path)
+                switch kind {
+                case .claude:
+                    items.append(.claude(url: url, mtimeSec: fastMtimeSec(url.path)))
+                    claudeCount += 1
+                case .codex:
+                    items.append(.codex(url: url, mtimeSec: fastMtimeSec(url.path)))
+                    codexCount += 1
+                case .agy(let src):
+                    items.append(.agy(url: url, source: src, mtimeSec: fastDBMtimeSec(url.path)))
                     agyCount += 1
                 }
             }
@@ -567,7 +835,7 @@ public actor UsageEngine {
         return (items, claudeCount, codexCount, agyCount)
     }
 
-    private static nonisolated func discoverWatchPaths(home: URL) -> [String] {
+    internal static nonisolated func discoverWatchPaths(home: URL, extraRoots: [URL] = []) -> [String] {
         let fm = FileManager.default
         var seen = Set<String>()
         var paths: [String] = []
@@ -585,17 +853,20 @@ public actor UsageEngine {
         }
 
         let canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL.path
-        let claudeConfigDir = RealHomeResolver.claudeConfigDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let claudeConfigDir = RealHomeResolver.claudeConfigDirectory(home: home).resolvingSymlinksInPath().standardizedFileURL
 
-        // Watch CLAUDE_CONFIG_DIR itself (when distinct from ~) so atomic renames of .claude.json trigger events.
+        // Watch CLAUDE_CONFIG_DIR itself (when distinct from ~) so atomic renames of .claude.json and creation of projects/ trigger events.
         // Never watch ~ directly via FSEvents; ~/.claude.json is monitored by SingleFileRenameWatcher instead.
         if claudeConfigDir.path != canonicalHome {
             addWatchPath(claudeConfigDir.path)
         }
         addWatchPath(claudeConfigDir.appendingPathComponent("projects").path)
 
-        let codexSessions = RealHomeResolver.codexHomeDirectory.appendingPathComponent("sessions").path
-        addWatchPath(codexSessions)
+        let codexHomeDir = RealHomeResolver.codexHomeDirectory(home: home).resolvingSymlinksInPath().standardizedFileURL
+        if codexHomeDir.path != canonicalHome {
+            addWatchPath(codexHomeDir.path)
+        }
+        addWatchPath(codexHomeDir.appendingPathComponent("sessions").path)
 
         // Watch ~/AntigravityProfiles as a directory so atomic renames/creations of .quota_cache*.json
         // and all Profile*/home/.gemini/antigravity* subdirectories are reliably caught.
@@ -616,17 +887,29 @@ public actor UsageEngine {
             addWatchPath(base.path)
             addWatchPath(base.appendingPathComponent("conversations").path)
         }
+        for extra in extraRoots {
+            addWatchPath(extra.path)
+        }
         return paths
     }
 
-    private static nonisolated func isRelevantEventPath(_ path: String) -> Bool {
+    private static nonisolated func isRelevantEventPath(_ path: String, extraRootPaths: [String] = []) -> Bool {
         if path.hasSuffix(".jsonl") {
-            return path.contains("/projects/") || path.contains("/sessions/")
+            if path.contains("/projects/") || path.contains("/sessions/") {
+                return true
+            }
+            if !extraRootPaths.isEmpty {
+                let std = URL(fileURLWithPath: path).standardizedFileURL.path
+                if extraRootPaths.contains(where: { std == $0 || std.hasPrefix($0 + "/") }) {
+                    return true
+                }
+            }
+            return false
         }
         if path.hasSuffix(".db") || path.hasSuffix(".db-wal") {
             return path.contains("/conversations/") || path.contains("conversation_summaries.db")
         }
-        if path.hasSuffix("/.claude.json") || path.contains(".quota_cache") {
+        if path.hasSuffix("/.claude.json") || path.contains(".quota_cache") || path.hasSuffix("/pricing_overrides.json") {
             return true
         }
         return false
@@ -763,14 +1046,24 @@ internal final class FSEventsWatcher: @unchecked Sendable {
 /// atomic temp-file renames without watching the entire home directory via FSEvents.
 private final class SingleFileRenameWatcher: @unchecked Sendable {
     private let path: String
+    private let notifyOnFinalDelete: Bool
+    private let watchParentWhenMissing: Bool
     private let callback: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "io.github.stankela16.milkit.filewatch", qos: .utility)
     private var source: DispatchSourceFileSystemObject?
+    private var parentDirSource: DispatchSourceFileSystemObject?
     private var rearmWorkItem: DispatchWorkItem?
     private var isStopped = false
 
-    init(path: String, callback: @escaping @Sendable (String) -> Void) {
+    init(
+        path: String,
+        notifyOnFinalDelete: Bool = false,
+        watchParentWhenMissing: Bool = false,
+        callback: @escaping @Sendable (String) -> Void
+    ) {
         self.path = path
+        self.notifyOnFinalDelete = notifyOnFinalDelete
+        self.watchParentWhenMissing = watchParentWhenMissing
         self.callback = callback
     }
 
@@ -794,9 +1087,42 @@ private final class SingleFileRenameWatcher: @unchecked Sendable {
             self.isStopped = true
             self.rearmWorkItem?.cancel()
             self.rearmWorkItem = nil
+            self.parentDirSource?.cancel()
+            self.parentDirSource = nil
             self.source?.cancel()
             self.source = nil
         }
+    }
+
+    private func attachParentWatcherIfNeededLocked() {
+        guard !isStopped, watchParentWhenMissing, source == nil, parentDirSource == nil else { return }
+        let parentPath = (path as NSString).deletingLastPathComponent
+        guard !parentPath.isEmpty else { return }
+        let dirFD = open(parentPath, O_EVTONLY)
+        guard dirFD >= 0 else { return }
+
+        let dirSrc = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: dirFD,
+            eventMask: [.write, .extend, .rename, .delete, .revoke],
+            queue: queue
+        )
+        dirSrc.setCancelHandler {
+            close(dirFD)
+        }
+        dirSrc.setEventHandler { [weak self] in
+            guard let self, !self.isStopped else { return }
+            let flags = self.parentDirSource?.data ?? []
+            if flags.contains(.delete) || flags.contains(.revoke) || flags.contains(.rename) {
+                self.parentDirSource?.cancel()
+                self.parentDirSource = nil
+                return
+            }
+            if access(self.path, F_OK) == 0 {
+                self.attachLocked(notifyOnAttach: true)
+            }
+        }
+        parentDirSource = dirSrc
+        dirSrc.resume()
     }
 
     private func attachLocked(notifyOnAttach: Bool) {
@@ -805,7 +1131,13 @@ private final class SingleFileRenameWatcher: @unchecked Sendable {
         source = nil
 
         let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            attachParentWatcherIfNeededLocked()
+            return
+        }
+
+        parentDirSource?.cancel()
+        parentDirSource = nil
 
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -836,7 +1168,16 @@ private final class SingleFileRenameWatcher: @unchecked Sendable {
     private func scheduleRearmLocked(attempt: Int) {
         rearmWorkItem?.cancel()
         rearmWorkItem = nil
-        guard !isStopped, attempt < 6 else { return }
+        guard !isStopped else { return }
+        guard attempt < 6 else {
+            if source == nil {
+                attachParentWatcherIfNeededLocked()
+                if notifyOnFinalDelete {
+                    callback(path)
+                }
+            }
+            return
+        }
         let delay: TimeInterval = attempt < 2 ? 0.25 : 0.6
         let item = DispatchWorkItem { [weak self] in
             guard let self, !self.isStopped else { return }
@@ -854,6 +1195,8 @@ private final class SingleFileRenameWatcher: @unchecked Sendable {
         isStopped = true
         rearmWorkItem?.cancel()
         rearmWorkItem = nil
+        parentDirSource?.cancel()
+        parentDirSource = nil
         source?.cancel()
         source = nil
     }

@@ -1,0 +1,112 @@
+name: Release Universal DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Stamp bundle version from release tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" Resources/Info.plist
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run headless unit tests
+        run: |
+          xcodebuild test \
+            -project Milkit.xcodeproj \
+            -scheme Milkit \
+            -destination 'platform=macOS' \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Build Universal Release Milkit.app (arm64 + x86_64)
+        run: |
+          xcodebuild build \
+            -project Milkit.xcodeproj \
+            -scheme Milkit \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
+          APP_PATH="build/DerivedData/Build/Products/Release/Milkit.app"
+          ARCHS_OUT="$(lipo -archs "${APP_PATH}/Contents/MacOS/Milkit")"
+          echo "Built architectures: ${ARCHS_OUT}"
+          case "${ARCHS_OUT}" in
+            *arm64*) ;;
+            *) echo "Missing arm64 slice" && exit 1 ;;
+          esac
+          case "${ARCHS_OUT}" in
+            *x86_64*) ;;
+            *) echo "Missing x86_64 slice" && exit 1 ;;
+          esac
+
+          codesign --force --deep --sign - "${APP_PATH}"
+          codesign --verify --deep --strict "${APP_PATH}"
+
+      - name: Package DMG and compute SHA256
+        run: |
+          DMG_NAME="Milkit-${VERSION}.dmg"
+          echo "DMG_NAME=${DMG_NAME}" >> "$GITHUB_ENV"
+
+          rm -rf build/dmg-staging "build/${DMG_NAME}" "build/${DMG_NAME}.sha256"
+          mkdir -p build/dmg-staging
+          ditto "build/DerivedData/Build/Products/Release/Milkit.app" build/dmg-staging/Milkit.app
+          codesign --verify --deep --strict build/dmg-staging/Milkit.app
+          ln -s /Applications build/dmg-staging/Applications
+
+          hdiutil create \
+            -volname "Milkit" \
+            -srcfolder build/dmg-staging \
+            -ov \
+            -format UDZO \
+            "build/${DMG_NAME}"
+
+          (cd build && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+          cat "build/${DMG_NAME}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA_LINE="$(cat "build/${DMG_NAME}.sha256")"
+          NOTES_HEADER=$'### Universal macOS Installer (Apple Silicon + Intel)\n- **SHA-256**: `'"${SHA_LINE}"$'`'
+          PRERELEASE_ARGS=()
+          case "${GITHUB_REF_NAME}" in
+            *-*) PRERELEASE_ARGS+=(--prerelease) ;;
+          esac
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              "build/${DMG_NAME}" \
+              "build/${DMG_NAME}.sha256" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "build/${DMG_NAME}" \
+              "build/${DMG_NAME}.sha256" \
+              --verify-tag \
+              --title "Milkit ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --notes "${NOTES_HEADER}" \
+              "${PRERELEASE_ARGS[@]}"
+          fi

@@ -27,6 +27,7 @@
 		86EBA38818430DDA19C5324F /* UsageParsers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 321FAE52E4902F92CF8393B5 /* UsageParsers.swift */; };
 		AA67A666B77690261C77AA87 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1425085BA69961DF60650DE /* AppDelegate.swift */; };
 		B1B0AF5E23C8A9CA4428F755 /* metric_pop.caf in Resources */ = {isa = PBXBuildFile; fileRef = D61162FF34BE6BE29A2F4560 /* metric_pop.caf */; };
+		B7D6EAFD8DD42D4093BA2293 /* HeatmapProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1FC2404ED4727296A42770 /* HeatmapProjection.swift */; };
 		BB854D45D6FB840B7A62A8D6 /* CodexJSONLParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E5D5578BF536C12818A743A /* CodexJSONLParser.swift */; };
 		BDE188550E74F34757D4055F /* UsageEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16883EA010FD74D4ABB017D6 /* UsageEngineTests.swift */; };
 		CAD52FD2D1ABFF2A0F24CD26 /* PricingCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 097CF535EB51F84860CB841D /* PricingCatalog.swift */; };
@@ -63,6 +64,7 @@
 		57027180F4D9CAB2BBC7999F /* morph_2d.caf */ = {isa = PBXFileReference; path = morph_2d.caf; sourceTree = "<group>"; };
 		6C3C3323779BE2608562C11D /* DesktopPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPanelController.swift; sourceTree = "<group>"; };
 		75AAEE1CF6E686A301F28639 /* CoralTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoralTheme.swift; sourceTree = "<group>"; };
+		7F1FC2404ED4727296A42770 /* HeatmapProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeatmapProjection.swift; sourceTree = "<group>"; };
 		87AF25EDF432AAAB37DDF042 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		9A839F0FA858500C4DE485FB /* QuotaReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaReader.swift; sourceTree = "<group>"; };
 		A497CAFA9B3DDC2C08246127 /* hover_tick.caf */ = {isa = PBXFileReference; path = hover_tick.caf; sourceTree = "<group>"; };
@@ -107,6 +109,7 @@
 				AA7ADA0053723FC5A689C22B /* Coral3DHeatmapView.swift */,
 				87AF25EDF432AAAB37DDF042 /* DashboardView.swift */,
 				B8F0F0036E9AD035778441D3 /* DesktopWidgetView.swift */,
+				7F1FC2404ED4727296A42770 /* HeatmapProjection.swift */,
 				522BB5BA655E30011F19D0C1 /* InsightsView.swift */,
 				0538A3B7BD3BB5D1016E97F1 /* ProjectDetailDrawerView.swift */,
 				1D683F9D8EFC5AA5DCD5745F /* SettingsView.swift */,
@@ -325,6 +328,7 @@
 				D68B9DECE973CCD529025789 /* DashboardView.swift in Sources */,
 				5227FDF337EB3722F9BF1617 /* DesktopPanelController.swift in Sources */,
 				401133B89B44C810AF235F1A /* DesktopWidgetView.swift in Sources */,
+				B7D6EAFD8DD42D4093BA2293 /* HeatmapProjection.swift in Sources */,
 				ED3ED5EEF93B780A2B893792 /* InsightsView.swift in Sources */,
 				58EA249F3060B13FB8413367 /* MilkitApp.swift in Sources */,
 				CAD52FD2D1ABFF2A0F24CD26 /* PricingCatalog.swift in Sources */,

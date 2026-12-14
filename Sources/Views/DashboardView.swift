@@ -221,6 +221,7 @@ public struct DashboardView: View {
                 // Right Rail (consistent 280pt across Overview and Models)
                 VStack(spacing: 16) {
                     liveQuotasRailCard
+                    subscriptionROIRailCard
                     tokenMixCard
                     topProjectsCompactCard
                 }
@@ -514,6 +515,86 @@ public struct DashboardView: View {
             }
         }
         .dashboardCard(padding: 16)
+    }
+
+    @ViewBuilder
+    private var subscriptionROIRailCard: some View {
+        let roi = state.subscriptionROI
+        let coral = CoralPalette.primaryAccent(for: colorScheme)
+        let green = CoralPalette.cacheAccent(for: colorScheme)
+
+        if roi.hasConfiguredPlan, let mult = roi.roiMultiplier {
+            let net = roi.netValueExtractedUSD
+            let isProfitable = net >= -0.005
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Milking Multiplier")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    HoverLinkButton(title: "Insights", helpText: "Inspect full Subscription ROI breakdown and export share card") {
+                        state.selectedTab = .insights
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(NumberFormatting.formatMultiplier(mult))
+                        .font(AppTypography.heroNumber(22))
+                        .foregroundStyle(mult >= 1.0 ? coral : .primary)
+                        .monospacedDigit()
+
+                    Text(NumberFormatting.signedCompactUSD(net))
+                        .font(AppTypography.monoCaption(11.5))
+                        .foregroundStyle(isProfitable ? green : .secondary)
+                        .monospacedDigit()
+
+                    Spacer()
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.09))
+                        if roi.breakEvenProgress > 0.0001 {
+                            Capsule()
+                                .fill(coral)
+                                .frame(width: max(6, geo.size.width * CGFloat(roi.breakEvenProgress)))
+                        }
+                    }
+                }
+                .frame(height: 6)
+
+                HStack {
+                    Text("\(NumberFormatting.compactUSD(roi.subscribedAPIEquivalentUSD)) API eq.")
+                        .font(AppTypography.monoCaption(10.5))
+                    Spacer()
+                    Text(
+                        roi.rangeDays == 30
+                            ? "\(NumberFormatting.compactUSD(roi.configuredMonthlyUSD))/mo"
+                            : "\(NumberFormatting.compactUSD(roi.periodSubscriptionUSD)) (\(state.timeRange.rawValue))"
+                    )
+                    .font(AppTypography.monoCaption(10.5))
+                    .foregroundStyle(.secondary)
+                }
+                .monospacedDigit()
+            }
+            .dashboardCard(padding: 16, tinted: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Milking Multiplier: \(NumberFormatting.formatMultiplier(mult)), net value \(NumberFormatting.signedCompactUSD(net))")
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Subscription ROI")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    HoverLinkButton(title: "Set Plans…", helpText: "Configure monthly AI subscription prices in Settings") {
+                        state.onOpenSettings?()
+                    }
+                }
+                Text("Enter your monthly AI subscription prices to see your live API Milking Multiplier.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .dashboardCard(padding: 16)
+        }
     }
 
     // MARK: - Tab 2: Projects (KPI strip + Detail Drawer + Searchable, sortable flat table)

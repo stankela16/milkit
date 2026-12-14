@@ -17,10 +17,7 @@ struct MilkitApp: App {
                 }
                 .keyboardShortcut(",", modifiers: .command)
 
-                Button("Open Analytics Dashboard") {
-                    appDelegate.summonDashboard()
-                }
-                .keyboardShortcut("t", modifiers: [.control, .option])
+                dashboardMenuButton
             }
 
             CommandMenu("Telemetry") {
@@ -28,6 +25,10 @@ struct MilkitApp: App {
                     appDelegate.state.refreshNow()
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Button(appDelegate.state.showDesktopWidget ? "Hide Desktop Widget" : "Show Desktop Widget") {
+                    appDelegate.state.showDesktopWidget.toggle()
+                }
 
                 Divider()
 
@@ -56,6 +57,7 @@ struct MilkitApp: App {
                     appDelegate.state.widgetIs3D.toggle()
                 }
                 .keyboardShortcut("d", modifiers: [.command, .option])
+                .disabled(!appDelegate.state.showDesktopWidget)
 
                 Divider()
 
@@ -72,6 +74,30 @@ struct MilkitApp: App {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var dashboardMenuButton: some View {
+        let cfg = appDelegate.state.globalHotKeyConfig
+        if appDelegate.state.globalHotKeyEnabled,
+           let keyStr = cfg.menuKeyEquivalent,
+           let firstChar = keyStr.first {
+            var mods: EventModifiers = []
+            let _ = {
+                if cfg.hasControl { mods.insert(.control) }
+                if cfg.hasOption { mods.insert(.option) }
+                if cfg.hasShift { mods.insert(.shift) }
+                if cfg.hasCommand { mods.insert(.command) }
+            }()
+            Button("Open Analytics Dashboard") {
+                appDelegate.summonDashboard()
+            }
+            .keyboardShortcut(KeyEquivalent(firstChar), modifiers: mods)
+        } else {
+            Button("Open Analytics Dashboard") {
+                appDelegate.summonDashboard()
             }
         }
     }

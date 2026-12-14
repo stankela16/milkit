@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Shared Pure Analytics Formatting Helpers (zero DateFormatter allocation in body)
 
@@ -139,6 +141,9 @@ public struct InsightsView: View {
                     recordsCard(burn: burn)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+
+                // 1b. Subscription ROI ("Milking Multiplier") + Shareable Summary / PNG Card Export
+                SubscriptionROICard(state: state)
 
                 // 2. Interactive 7×24 Time-of-Day Activity Heatmap Card
                 ActivityMatrixCard(
@@ -1211,5 +1216,488 @@ private struct DualRatioBar: View {
         }
         .frame(height: height)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Subscription ROI ("Milking Multiplier") Card & Retina PNG Share Card Exporter
+
+private struct SubscriptionROICard: View {
+    @Bindable var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var feedbackLabel: String?
+    @State private var feedbackTask: Task<Void, Never>?
+
+    private var dailyWindowCosts: [Double] {
+        state.snapshot.dailySeries
+            .suffix(max(1, min(30, state.timeRange.dayCount)))
+            .map(\.costUSD)
+    }
+
+    private func providerAccent(_ kind: ProviderKind) -> Color {
+        switch kind {
+        case .claude: CoralPalette.claudeAccent(for: colorScheme)
+        case .codex: CoralPalette.codexAccent(for: colorScheme)
+        case .antigravity: CoralPalette.agyAccent(for: colorScheme)
+        }
+    }
+
+    var body: some View {
+        let roi = state.subscriptionROI
+        let rangeLabel = state.timeRange.rawValue
+        let coral = CoralPalette.primaryAccent(for: colorScheme)
+        let green = CoralPalette.cacheAccent(for: colorScheme)
+
+        if !roi.hasConfiguredPlan {
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles.rectangle.stack.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(coral)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Subscription ROI · Milking Multiplier")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Add your monthly AI plan costs ($20 / $100 / $200) in Settings to track real API-equivalent ROI and export share cards.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("Configure Plans…") {
+                    SoundEngine.shared.play(.click)
+                    state.onOpenSettings?()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open Settings to set monthly subscription prices per provider")
+            }
+            .dashboardCard(padding: 16)
+        } else {
+            let mult = roi.roiMultiplier ?? 0
+            let net = roi.netValueExtractedUSD
+            let isProfitable = net >= -0.005
+            let configuredProviders = roi.providerItems.filter { $0.isConfigured }
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("SUBSCRIPTION ROI · MILKING MULTIPLIER")
+                                .font(AppTypography.monoCaption(10))
+                                .foregroundStyle(coral)
+                            Text(rangeLabel)
+                                .font(AppTypography.monoCaption(10))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                        Text(
+                            roi.rangeDays == 30
+                                ? "\(NumberFormatting.compactUSD(roi.subscribedAPIEquivalentUSD)) API-equivalent value extracted from \(NumberFormatting.compactUSD(roi.configuredMonthlyUSD))/mo plans"
+                                : "\(NumberFormatting.compactUSD(roi.subscribedAPIEquivalentUSD)) API-equivalent value vs \(NumberFormatting.compactUSD(roi.periodSubscriptionUSD)) prorated (\(NumberFormatting.compactUSD(roi.configuredMonthlyUSD))/mo)"
+                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if let feedbackLabel {
+                            Text(feedbackLabel)
+                                .font(AppTypography.monoCaption(10.5))
+                                .foregroundStyle(green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(green.opacity(0.12), in: Capsule())
+                                .transition(.opacity)
+                        }
+
+                        Button {
+                            copySummaryText(roi: roi, rangeLabel: rangeLabel)
+                        } label: {
+                            Label("Copy Summary", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Copy a privacy-safe text summary of your Subscription ROI to the clipboard")
+
+                        Button {
+                            copyPNGCard(roi: roi, rangeLabel: rangeLabel)
+                        } label: {
+                            Label("Copy Card", systemImage: "photo.on.rectangle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Copy a 2× Retina PNG ROI card to the clipboard")
+
+                        Button {
+                            exportPNGCard(roi: roi, rangeLabel: rangeLabel)
+                        } label: {
+                            Label("Export PNG…", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Save a shareable 1200×640 PNG ROI card to disk")
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 24) {
+                    // Hero Multiplier
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("MULTIPLIER")
+                            .font(AppTypography.monoCaption(10))
+                            .foregroundStyle(.secondary)
+                        Text(NumberFormatting.formatMultiplier(mult))
+                            .font(AppTypography.heroNumber(28))
+                            .foregroundStyle(mult >= 1.0 ? coral : .primary)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(value: mult))
+                            .animation(reduceMotion ? .none : .snappy(duration: 0.25), value: mult)
+                    }
+
+                    Divider()
+                        .frame(height: 40)
+
+                    // Net Value Extracted
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(isProfitable ? "NET VALUE EXTRACTED" : "TO BREAK-EVEN")
+                            .font(AppTypography.monoCaption(10))
+                            .foregroundStyle(.secondary)
+                        Text(NumberFormatting.signedCompactUSD(net))
+                            .font(AppTypography.metricNumber(22))
+                            .foregroundStyle(isProfitable ? green : .secondary)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(value: net))
+                            .animation(reduceMotion ? .none : .snappy(duration: 0.25), value: net)
+                    }
+
+                    Divider()
+                        .frame(height: 40)
+
+                    // Subscribed API Eq vs Plan Spend Bar
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Plan Cost \(NumberFormatting.compactUSD(roi.periodSubscriptionUSD))")
+                                .font(AppTypography.monoCaption(10.5))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("API Value \(NumberFormatting.compactUSD(roi.subscribedAPIEquivalentUSD))")
+                                .font(AppTypography.monoCaption(10.5))
+                                .foregroundStyle(coral)
+                        }
+                        .monospacedDigit()
+
+                        let surplus = roi.subscribedAPIEquivalentUSD - roi.periodSubscriptionUSD
+                        if surplus > 0.005 {
+                            DualRatioBar(
+                                leadingWeight: roi.periodSubscriptionUSD,
+                                trailingWeight: surplus,
+                                leadingColor: Color.secondary.opacity(0.45),
+                                trailingColor: coral,
+                                height: 8,
+                                spacing: 4,
+                                minSegmentWidth: 6
+                            )
+                        } else {
+                            DualRatioBar(
+                                leadingWeight: roi.subscribedAPIEquivalentUSD,
+                                trailingWeight: max(0, roi.periodSubscriptionUSD - roi.subscribedAPIEquivalentUSD),
+                                leadingColor: coral,
+                                trailingColor: Color.primary.opacity(0.09),
+                                height: 8,
+                                spacing: 4,
+                                minSegmentWidth: 6
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+
+                if !configuredProviders.isEmpty {
+                    HStack(spacing: 12) {
+                        ForEach(configuredProviders) { item in
+                            let accent = providerAccent(item.provider)
+                            let itemMult = item.roiMultiplier ?? 0
+                            let denomLabel = roi.rangeDays == 30
+                                ? "\(NumberFormatting.compactUSD(item.monthlySubscriptionUSD)) mo"
+                                : NumberFormatting.compactUSD(item.periodSubscriptionUSD)
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(accent)
+                                    .frame(width: 8, height: 8)
+                                Text(item.provider.shortName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(NumberFormatting.formatMultiplier(itemMult))
+                                    .font(AppTypography.monoCaption(11))
+                                    .foregroundStyle(accent)
+                                Text("(\(NumberFormatting.compactUSD(item.apiEquivalentUSD)) / \(denomLabel))")
+                                    .font(AppTypography.monoCaption(10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .monospacedDigit()
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(accent.opacity(0.08), in: Capsule())
+                        }
+
+                        if roi.unconfiguredAPIEquivalentUSD > 0.01 {
+                            Text("+\(NumberFormatting.compactUSD(roi.unconfiguredAPIEquivalentUSD)) on $0/mo tools")
+                                .font(AppTypography.monoCaption(10.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .dashboardCard(padding: 16, tinted: true)
+            .onDisappear {
+                feedbackTask?.cancel()
+            }
+        }
+    }
+
+    private func flashFeedback(_ text: String) {
+        feedbackTask?.cancel()
+        withAnimation(reduceMotion ? .none : .easeOut(duration: 0.16)) {
+            feedbackLabel = text
+        }
+        feedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.0))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? .none : .easeOut(duration: 0.2)) {
+                feedbackLabel = nil
+            }
+        }
+    }
+
+    private func copySummaryText(roi: SubscriptionROISummary, rangeLabel: String) {
+        SoundEngine.shared.play(.click)
+        let summary = roi.shareSummaryText(
+            timeRangeLabel: rangeLabel,
+            currentStreakDays: state.snapshot.currentStreakDays
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(summary, forType: .string)
+        flashFeedback("Summary copied")
+    }
+
+    private func copyPNGCard(roi: SubscriptionROISummary, rangeLabel: String) {
+        SoundEngine.shared.play(.click)
+        guard let pngData = MilkingROIShareCardRenderer.renderPNGData(
+            roi: roi,
+            timeRangeLabel: rangeLabel,
+            currentStreakDays: state.snapshot.currentStreakDays,
+            dailyCosts: dailyWindowCosts
+        ) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setData(pngData, forType: .png)
+        flashFeedback("Card copied")
+    }
+
+    private func exportPNGCard(roi: SubscriptionROISummary, rangeLabel: String) {
+        SoundEngine.shared.play(.click)
+        guard let pngData = MilkingROIShareCardRenderer.renderPNGData(
+            roi: roi,
+            timeRangeLabel: rangeLabel,
+            currentStreakDays: state.snapshot.currentStreakDays,
+            dailyCosts: dailyWindowCosts
+        ) else { return }
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "milkit-roi-\(rangeLabel.lowercased()).png"
+        panel.title = "Export Milkit ROI Card"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try pngData.write(to: url, options: .atomic)
+                flashFeedback("Saved PNG")
+            } catch {
+                flashFeedback("Export failed")
+            }
+        }
+    }
+}
+
+/// Pure SwiftUI Retina PNG renderer for the privacy-safe Subscription ROI Share Card (1200×640 px @ 2×).
+@MainActor
+public enum MilkingROIShareCardRenderer {
+    public static let cardSize = CGSize(width: 600, height: 320)
+
+    public static func renderPNGData(
+        roi: SubscriptionROISummary,
+        timeRangeLabel: String,
+        currentStreakDays: Int,
+        dailyCosts: [Double],
+        scale: CGFloat = 2.0
+    ) -> Data? {
+        let view = MilkingROIShareCardView(
+            roi: roi,
+            timeRangeLabel: timeRangeLabel,
+            currentStreakDays: currentStreakDays,
+            dailyCosts: dailyCosts
+        )
+        .frame(width: cardSize.width, height: cardSize.height)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = max(1.0, scale)
+        renderer.proposedSize = ProposedViewSize(cardSize)
+        guard let cgImage = renderer.cgImage else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .png, properties: [:])
+    }
+}
+
+private struct MilkingROIShareCardView: View {
+    let roi: SubscriptionROISummary
+    let timeRangeLabel: String
+    let currentStreakDays: Int
+    let dailyCosts: [Double]
+
+    var body: some View {
+        let mult = roi.roiMultiplier ?? 0
+        let net = roi.netValueExtractedUSD
+        let coralBright = CoralPalette.c300.color
+        let coralMid = CoralPalette.c400.color
+        let coralDeep = CoralPalette.c700.color
+        let green = CoralPalette.cacheAccent(for: .dark)
+        let bars: [Double] = {
+            let trimmed = Array(dailyCosts.suffix(30))
+            return trimmed.isEmpty ? Array(repeating: 0.0, count: 14) : trimmed
+        }()
+        let maxBar = max(0.01, bars.max() ?? 1.0)
+        let configuredProviders = roi.providerItems.filter { $0.isConfigured }
+
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.08, green: 0.07, blue: 0.08),
+                    Color(red: 0.13, green: 0.09, blue: 0.09),
+                    Color(red: 0.09, green: 0.08, blue: 0.09)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            RadialGradient(
+                colors: [coralDeep.opacity(0.38), Color.clear],
+                center: .topTrailing,
+                startRadius: 16,
+                endRadius: 340
+            )
+
+            VStack(alignment: .leading, spacing: 16) {
+                // Header
+                HStack(alignment: .center, spacing: 8) {
+                    Circle()
+                        .fill(coralBright)
+                        .frame(width: 8, height: 8)
+                    Text("MILKIT · SUBSCRIPTION ROI")
+                        .font(AppTypography.monoCaption(11))
+                        .foregroundStyle(coralBright)
+                    Spacer()
+                    Text("\(timeRangeLabel) · \(roi.providerFilter == .all ? "ALL PLANS" : roi.providerFilter.rawValue.uppercased())")
+                        .font(AppTypography.monoCaption(10.5))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
+
+                // Hero Multiplier + Metrics
+                HStack(alignment: .lastTextBaseline, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(roi.hasConfiguredPlan ? NumberFormatting.formatMultiplier(mult) : NumberFormatting.compactUSD(roi.totalAPIEquivalentUSD))
+                            .font(AppTypography.heroNumber(48))
+                            .foregroundStyle(.white)
+                            .monospacedDigit()
+                        Text(roi.hasConfiguredPlan ? "MILKING MULTIPLIER" : "API-EQUIVALENT BURN")
+                            .font(AppTypography.monoCaption(10.5))
+                            .foregroundStyle(coralBright)
+                    }
+
+                    Spacer()
+
+                    if roi.hasConfiguredPlan {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(NumberFormatting.signedCompactUSD(net))
+                                .font(AppTypography.metricNumber(26))
+                                .foregroundStyle(net >= 0 ? green : Color.white.opacity(0.8))
+                                .monospacedDigit()
+                            Text("NET VALUE (\(NumberFormatting.compactUSD(roi.subscribedAPIEquivalentUSD)) vs \(NumberFormatting.compactUSD(roi.periodSubscriptionUSD)))")
+                                .font(AppTypography.monoCaption(10))
+                                .foregroundStyle(Color.white.opacity(0.68))
+                        }
+                    }
+                }
+
+                // Mini Coral Skyline Bars
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(Array(bars.enumerated()), id: \.offset) { _, val in
+                        let norm = max(0, min(1, val / maxBar))
+                        let barH = val > 0.0001 ? max(6, 56 * CGFloat(sqrt(norm))) : 3
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(
+                                val > 0.0001
+                                    ? LinearGradient(
+                                        colors: [coralBright, coralMid],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    : LinearGradient(
+                                        colors: [Color.white.opacity(0.10), Color.white.opacity(0.08)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                            )
+                            .frame(maxWidth: .infinity)
+                            .frame(height: barH)
+                    }
+                }
+                .frame(height: 60, alignment: .bottom)
+
+                Spacer(minLength: 0)
+
+                // Footer KPIs (strictly privacy-safe: zero repo names, zero paths)
+                HStack(spacing: 12) {
+                    Text("\(NumberFormatting.compactTokens(roi.totalTokens)) tokens")
+                    Text("·")
+                    Text("+\(NumberFormatting.compactUSD(roi.cacheSavedUSD)) cache saved")
+                    if currentStreakDays > 0 {
+                        Text("·")
+                        Text("\(currentStreakDays)d streak")
+                    }
+                    if !configuredProviders.isEmpty {
+                        Text("·")
+                        Text(
+                            configuredProviders.map {
+                                "\($0.provider.shortName) \(NumberFormatting.formatMultiplier($0.roiMultiplier ?? 0))"
+                            }.joined(separator: " / ")
+                        )
+                        .lineLimit(1)
+                    }
+                    Spacer()
+                    Text("milkit")
+                        .foregroundStyle(coralBright)
+                }
+                .font(AppTypography.monoCaption(10.5))
+                .foregroundStyle(Color.white.opacity(0.70))
+                .monospacedDigit()
+            }
+            .padding(24)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(coralBright.opacity(0.32), lineWidth: 1.25)
+        )
     }
 }

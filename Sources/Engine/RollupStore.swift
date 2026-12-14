@@ -8,6 +8,25 @@ public struct FileCursor: Sendable {
     public var lastStepIdx: Int64
     public var lastGenIdx: Int64
     public var mtimeNs: Int64
+    public var prunedThroughDay: String
+
+    public init(
+        path: String,
+        inode: Int64,
+        byteOffset: Int64,
+        lastStepIdx: Int64,
+        lastGenIdx: Int64,
+        mtimeNs: Int64,
+        prunedThroughDay: String = ""
+    ) {
+        self.path = path
+        self.inode = inode
+        self.byteOffset = byteOffset
+        self.lastStepIdx = lastStepIdx
+        self.lastGenIdx = lastGenIdx
+        self.mtimeNs = mtimeNs
+        self.prunedThroughDay = prunedThroughDay
+    }
 }
 
 public struct UsageRecord: Sendable {
@@ -121,18 +140,20 @@ private let SQLITE_TRANSIENT_DESTRUCTOR = unsafeBitCast(-1, to: sqlite3_destruct
 /// All operations run serialized inside `UsageEngine` actor.
 public final class RollupStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 3
+    private static let pricingFingerprintMetaKey = "pricing_fingerprint"
 
     private var db: OpaquePointer?
     public let dbURL: URL
+    public private(set) var didResetForPricingChange: Bool = false
 
-    public init(dbURL: URL) throws {
+    public init(dbURL: URL, pricingFingerprint: String = PricingCatalog.currentFingerprint) throws {
         self.dbURL = dbURL
         try FileManager.default.createDirectory(
             at: dbURL.deletingLastPathComponent(),
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try openAndMigrate()
+        try openAndMigrate(pricingFingerprint: pricingFingerprint)
     }
 
     deinit {
@@ -158,7 +179,7 @@ public final class RollupStore: @unchecked Sendable {
         return sqlite3_column_int(s, 0)
     }
 
-    private func openAndMigrate() throws {
+    private func openAndMigrate(pricingFingerprint: String) throws {
         var handle: OpaquePointer?
         let rc = sqlite3_open_v2(
             dbURL.path,
@@ -180,13 +201,19 @@ public final class RollupStore: @unchecked Sendable {
         """)
 
         let ddl = """
+        CREATE TABLE IF NOT EXISTS rollup_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS file_cursors (
             path TEXT PRIMARY KEY,
             inode INTEGER NOT NULL DEFAULT 0,
             byte_offset INTEGER NOT NULL DEFAULT 0,
             last_step_idx INTEGER NOT NULL DEFAULT -1,
             last_gen_idx INTEGER NOT NULL DEFAULT -1,
-            mtime_ns INTEGER NOT NULL DEFAULT 0
+            mtime_ns INTEGER NOT NULL DEFAULT 0,
+            pruned_through_day TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS dedupe_state (
@@ -204,9 +231,12 @@ public final class RollupStore: @unchecked Sendable {
             source TEXT NOT NULL DEFAULT '',
             model TEXT NOT NULL DEFAULT '',
             project TEXT NOT NULL DEFAULT '',
-            session_id TEXT NOT NULL DEFAULT ''
+            session_id TEXT NOT NULL DEFAULT '',
+            cursor_path TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_dedupe_project_session ON dedupe_state(project, session_id);
+        CREATE INDEX IF NOT EXISTS idx_dedupe_day ON dedupe_state(day);
+        CREATE INDEX IF NOT EXISTS idx_dedupe_cursor_path ON dedupe_state(cursor_path);
 
         CREATE TABLE IF NOT EXISTS hourly_cube (
             day TEXT NOT NULL,
@@ -254,12 +284,160 @@ public final class RollupStore: @unchecked Sendable {
                 """)
             }
 
+            // Add incremental v3 columns before index creation when upgrading an existing v3 database
+            if existingVersion >= Self.currentSchemaVersion {
+                try ensureColumnExists(table: "file_cursors", column: "pruned_through_day", definition: "TEXT NOT NULL DEFAULT ''")
+                try ensureColumnExists(table: "dedupe_state", column: "cursor_path", definition: "TEXT NOT NULL DEFAULT ''")
+            }
+
             try exec(ddl)
 
             if existingVersion < Self.currentSchemaVersion {
                 try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
             }
+
+            // Ensure cached costs never mix stale catalog rates with updated rates or overrides
+            let storedFingerprint = try readMetaValueLocked(forKey: Self.pricingFingerprintMetaKey)
+            if let storedFingerprint {
+                if storedFingerprint != pricingFingerprint {
+                    try wipeRollupDataTablesLocked()
+                    try writeMetaValueLocked(pricingFingerprint, forKey: Self.pricingFingerprintMetaKey)
+                    self.didResetForPricingChange = true
+                }
+            } else {
+                // First open with rollup_meta: preserve existing v3 rows if built-in rates match and no overrides differ
+                if try hasAnyRollupRowsLocked(), pricingFingerprint != PricingCatalog.builtInCatalogFingerprint {
+                    try wipeRollupDataTablesLocked()
+                    self.didResetForPricingChange = true
+                }
+                try writeMetaValueLocked(pricingFingerprint, forKey: Self.pricingFingerprintMetaKey)
+            }
+
             try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func ensureColumnExists(table: String, column: String, definition: String) throws {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let checkTableRC = sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;", -1, &stmt, nil)
+        guard checkTableRC == SQLITE_OK, let ts = stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            return
+        }
+        sqlite3_bind_text(ts, 1, table, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+        let tableExists = (sqlite3_step(ts) == SQLITE_ROW)
+        sqlite3_finalize(ts)
+        guard tableExists else { return }
+
+        var infoStmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &infoStmt, nil)
+        guard rc == SQLITE_OK, let s = infoStmt else {
+            if let infoStmt { sqlite3_finalize(infoStmt) }
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "table_info(\(table)) failed: \(msg)"])
+        }
+        var exists = false
+        while sqlite3_step(s) == SQLITE_ROW {
+            if let c = sqlite3_column_text(s, 1), String(cString: c) == column {
+                exists = true
+                break
+            }
+        }
+        sqlite3_finalize(s)
+        if !exists {
+            try exec("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        }
+    }
+
+    private func readMetaValueLocked(forKey key: String) throws -> String? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, "SELECT value FROM rollup_meta WHERE key = ?;", -1, &stmt, nil)
+        guard rc == SQLITE_OK, let s = stmt else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "readMeta prepare failed: \(msg)"])
+        }
+        defer { sqlite3_finalize(s) }
+        sqlite3_bind_text(s, 1, key, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+        let stepRC = sqlite3_step(s)
+        if stepRC == SQLITE_ROW {
+            return sqlite3_column_text(s, 0).map { String(cString: $0) }
+        } else if stepRC == SQLITE_DONE {
+            return nil
+        } else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(stepRC), userInfo: [NSLocalizedDescriptionKey: "readMeta step failed: \(msg)"])
+        }
+    }
+
+    private func writeMetaValueLocked(_ value: String, forKey key: String) throws {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let sql = """
+        INSERT INTO rollup_meta(key, value) VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+        """
+        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK, let s = stmt else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "writeMeta prepare failed: \(msg)"])
+        }
+        defer { sqlite3_finalize(s) }
+        sqlite3_bind_text(s, 1, key, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+        sqlite3_bind_text(s, 2, value, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+        let stepRC = sqlite3_step(s)
+        guard stepRC == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(stepRC), userInfo: [NSLocalizedDescriptionKey: "writeMeta step failed: \(msg)"])
+        }
+    }
+
+    private func hasAnyRollupRowsLocked() throws -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, "SELECT 1 FROM hourly_cube LIMIT 1;", -1, &stmt, nil)
+        guard rc == SQLITE_OK, let s = stmt else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "RollupStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "hasAnyRollupRows failed: \(msg)"])
+        }
+        defer { sqlite3_finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW
+    }
+
+    private func wipeRollupDataTablesLocked() throws {
+        try exec("""
+        DELETE FROM file_cursors;
+        DELETE FROM dedupe_state;
+        DELETE FROM hourly_cube;
+        DELETE FROM day_sessions;
+        """)
+    }
+
+    public func storedPricingFingerprint() -> String? {
+        try? readMetaValueLocked(forKey: Self.pricingFingerprintMetaKey)
+    }
+
+    /// Atomically checks whether `fingerprint` differs from the stored pricing fingerprint.
+    /// If changed, clears all rollup tables and stores the new fingerprint, returning `true` so caller re-indexes.
+    @discardableResult
+    public func syncPricingFingerprint(_ fingerprint: String) throws -> Bool {
+        guard db != nil else { return false }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let stored = try readMetaValueLocked(forKey: Self.pricingFingerprintMetaKey)
+            guard stored != fingerprint else {
+                try exec("COMMIT;")
+                return false
+            }
+            try wipeRollupDataTablesLocked()
+            try writeMetaValueLocked(fingerprint, forKey: Self.pricingFingerprintMetaKey)
+            self.didResetForPricingChange = true
+            try exec("COMMIT;")
+            return true
         } catch {
             try? exec("ROLLBACK;")
             throw error
@@ -285,19 +463,21 @@ public final class RollupStore: @unchecked Sendable {
 
     public func cursor(for path: String) -> FileCursor? {
         guard let db else { return nil }
-        let sql = "SELECT inode, byte_offset, last_step_idx, last_gen_idx, mtime_ns FROM file_cursors WHERE path = ?"
+        let sql = "SELECT inode, byte_offset, last_step_idx, last_gen_idx, mtime_ns, pruned_through_day FROM file_cursors WHERE path = ?"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT_DESTRUCTOR)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let prunedDay = sqlite3_column_text(stmt, 5).map { String(cString: $0) } ?? ""
         return FileCursor(
             path: path,
             inode: sqlite3_column_int64(stmt, 0),
             byteOffset: sqlite3_column_int64(stmt, 1),
             lastStepIdx: sqlite3_column_int64(stmt, 2),
             lastGenIdx: sqlite3_column_int64(stmt, 3),
-            mtimeNs: sqlite3_column_int64(stmt, 4)
+            mtimeNs: sqlite3_column_int64(stmt, 4),
+            prunedThroughDay: prunedDay
         )
     }
 
@@ -308,6 +488,11 @@ public final class RollupStore: @unchecked Sendable {
 
         try exec("BEGIN IMMEDIATE;")
         do {
+            // Inspect existing cursor inside the write transaction to guard against double-counting
+            // if a cold file whose historical dedupe_state was compacted is later re-read (e.g. cp -R / rsync inode change, even across multiple flushes).
+            let prevCursor = self.cursor(for: cursor.path)
+            let prevPrunedThroughDay = prevCursor?.prunedThroughDay ?? ""
+
             let selectDedupeSQL = """
             SELECT input_tok, output_tok, cache_read, cache_create, cost_usd, cache_saved, is_estimated,
                    day, hour, provider, source, model, project, session_id
@@ -317,9 +502,9 @@ public final class RollupStore: @unchecked Sendable {
             let upsertDedupeSQL = """
             INSERT INTO dedupe_state(
                 dedupe_key, input_tok, output_tok, cache_read, cache_create, cost_usd, cache_saved, is_estimated,
-                day, hour, provider, source, model, project, session_id
+                day, hour, provider, source, model, project, session_id, cursor_path
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(dedupe_key) DO UPDATE SET
                 input_tok = excluded.input_tok,
                 output_tok = excluded.output_tok,
@@ -334,7 +519,8 @@ public final class RollupStore: @unchecked Sendable {
                 source = excluded.source,
                 model = excluded.model,
                 project = excluded.project,
-                session_id = excluded.session_id
+                session_id = excluded.session_id,
+                cursor_path = CASE WHEN excluded.cursor_path != '' THEN excluded.cursor_path ELSE dedupe_state.cursor_path END
             """
             let upsertCubeSQL = """
             INSERT INTO hourly_cube(day, hour, provider, source, model, project, input_tok, output_tok, cache_read, cache_create, cost_usd, cache_saved, is_estimated, turns)
@@ -377,14 +563,19 @@ public final class RollupStore: @unchecked Sendable {
                 END
             """
             let upsertCursorSQL = """
-            INSERT INTO file_cursors(path, inode, byte_offset, last_step_idx, last_gen_idx, mtime_ns)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT INTO file_cursors(path, inode, byte_offset, last_step_idx, last_gen_idx, mtime_ns, pruned_through_day)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 inode = excluded.inode,
                 byte_offset = excluded.byte_offset,
                 last_step_idx = excluded.last_step_idx,
                 last_gen_idx = excluded.last_gen_idx,
-                mtime_ns = excluded.mtime_ns
+                mtime_ns = excluded.mtime_ns,
+                pruned_through_day = CASE
+                    WHEN excluded.pruned_through_day != '' AND excluded.pruned_through_day > file_cursors.pruned_through_day
+                    THEN excluded.pruned_through_day
+                    ELSE file_cursors.pruned_through_day
+                END
             """
 
             var selStmt: OpaquePointer?
@@ -515,6 +706,11 @@ public final class RollupStore: @unchecked Sendable {
                 let targetProject = shouldMigrateProject ? r.project : (existed ? oldProject : r.project)
                 let targetSessionId = !r.sessionId.isEmpty ? r.sessionId : oldSessionId
 
+                let isAlreadyCommittedColdReRead = !existed
+                    && !prevPrunedThroughDay.isEmpty
+                    && !r.day.isEmpty
+                    && r.day <= prevPrunedThroughDay
+
                 if !existed || hasPositiveDelta || shouldMigrateProject {
                     sqlite3_reset(dedStmt)
                     sqlite3_bind_text(dedStmt, 1, r.dedupeKey, -1, SQLITE_TRANSIENT_DESTRUCTOR)
@@ -532,9 +728,12 @@ public final class RollupStore: @unchecked Sendable {
                     sqlite3_bind_text(dedStmt, 13, targetModel, -1, SQLITE_TRANSIENT_DESTRUCTOR)
                     sqlite3_bind_text(dedStmt, 14, targetProject, -1, SQLITE_TRANSIENT_DESTRUCTOR)
                     sqlite3_bind_text(dedStmt, 15, targetSessionId, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                    sqlite3_bind_text(dedStmt, 16, cursor.path, -1, SQLITE_TRANSIENT_DESTRUCTOR)
                     try stepDone(dedStmt, label: "upsert dedupe")
 
-                    if shouldMigrateProject {
+                    if isAlreadyCommittedColdReRead {
+                        // Re-hydrated dedupe_state after cold cursor reset (e.g. cp -R inode change) without double-adding to hourly_cube.
+                    } else if shouldMigrateProject {
                         // Move full turn totals out of 'general' and into the resolved real project bucket
                         sqlite3_reset(subCubeStmt)
                         sqlite3_bind_int64(subCubeStmt, 1, oldIn)
@@ -598,7 +797,7 @@ public final class RollupStore: @unchecked Sendable {
                         try stepDone(cubeStmt, label: "upsert cube")
                     }
 
-                    if dCost > 1e-9 || dTokens > 0 || dTurns > 0 {
+                    if !isAlreadyCommittedColdReRead && (dCost > 1e-9 || dTokens > 0 || dTurns > 0) {
                         batchDelta.costUSD += dCost
                         batchDelta.tokens += dTokens
                         batchDelta.cacheSavedUSD += dSaved
@@ -632,10 +831,230 @@ public final class RollupStore: @unchecked Sendable {
             sqlite3_bind_int64(curStmt, 4, cursor.lastStepIdx)
             sqlite3_bind_int64(curStmt, 5, cursor.lastGenIdx)
             sqlite3_bind_int64(curStmt, 6, cursor.mtimeNs)
+            sqlite3_bind_text(curStmt, 7, cursor.prunedThroughDay, -1, SQLITE_TRANSIENT_DESTRUCTOR)
             try stepDone(curStmt, label: "upsert cursor")
 
             try exec("COMMIT;")
             return batchDelta
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    public func dedupeRowCount() -> Int {
+        guard let db else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM dedupe_state;", -1, &stmt, nil) == SQLITE_OK,
+              let s = stmt else { return 0 }
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(s, 0))
+    }
+
+    /// Prunes cold historical `dedupe_state` rows belonging to long-untouched files already tracked in `file_cursors`,
+    /// preserving `hourly_cube`, unattributed `'general'` sessions, recently active sessions, and Antigravity's latest
+    /// generation watermark row while recording `pruned_through_day` on `file_cursors` so inode resets never double-count.
+    @discardableResult
+    public func compactColdDedupeState(
+        now: Date = Date(),
+        retentionDays: Int = 45,
+        maxRetainedRows: Int = 250_000
+    ) throws -> Int {
+        guard let db else { return 0 }
+        let cal = Self.localGregorianCalendar()
+        let todayStart = cal.startOfDay(for: now)
+        let effectiveRetention = max(14, retentionDays)
+        guard let cutoffDate = cal.date(byAdding: .day, value: -effectiveRetention, to: todayStart),
+              let lastPrunedDate = cal.date(byAdding: .day, value: -1, to: cutoffDate) else {
+            return 0
+        }
+        let cutoffDayStr = Self.formatDayKey(cutoffDate, calendar: cal)
+        let lastPrunedDayStr = Self.formatDayKey(lastPrunedDate, calendar: cal)
+        let cutoffSec = Int64(cutoffDate.timeIntervalSince1970)
+        let (cutoffMtimeNs, overflow) = cutoffSec.multipliedReportingOverflow(by: 1_000_000_000)
+        let safeCutoffMtimeNs = overflow ? Int64.max : cutoffMtimeNs
+
+        let eligibleWhereClause = """
+        day != '' AND day <= ?
+          AND project != 'general' AND project != ''
+          AND cursor_path != ''
+          AND EXISTS (
+              SELECT 1 FROM file_cursors fc
+              WHERE fc.path = dedupe_state.cursor_path
+                AND fc.mtime_ns > 0
+                AND fc.mtime_ns < ?
+          )
+          AND (
+              session_id = '' OR NOT EXISTS (
+                  SELECT 1 FROM day_sessions ds
+                  WHERE ds.session_id = dedupe_state.session_id
+                    AND ds.day >= ?
+              )
+          )
+          AND NOT (
+              provider = 'antigravity'
+              AND rowid = (
+                  SELECT MAX(d2.rowid) FROM dedupe_state d2
+                  WHERE d2.cursor_path = dedupe_state.cursor_path
+              )
+          )
+        """
+
+        var totalDeleted = 0
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            // 1. Stamp pruned_through_day on file_cursors that own cold rows being pruned
+            let markCursorsSQL = """
+            UPDATE file_cursors
+            SET pruned_through_day = CASE
+                WHEN pruned_through_day < ? THEN ?
+                ELSE pruned_through_day
+            END
+            WHERE path IN (
+                SELECT DISTINCT cursor_path FROM dedupe_state
+                WHERE \(eligibleWhereClause)
+            )
+            """
+            var markStmt: OpaquePointer?
+            let markPrep = sqlite3_prepare_v2(db, markCursorsSQL, -1, &markStmt, nil)
+            guard markPrep == SQLITE_OK, let ms = markStmt else {
+                if let markStmt { sqlite3_finalize(markStmt) }
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "RollupStore", code: Int(markPrep), userInfo: [NSLocalizedDescriptionKey: "markCursors prepare failed: \(msg)"])
+            }
+            defer { sqlite3_finalize(ms) }
+            sqlite3_bind_text(ms, 1, lastPrunedDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(ms, 2, lastPrunedDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_text(ms, 3, lastPrunedDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_int64(ms, 4, safeCutoffMtimeNs)
+            sqlite3_bind_text(ms, 5, cutoffDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            let markStep = sqlite3_step(ms)
+            guard markStep == SQLITE_DONE else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "RollupStore", code: Int(markStep), userInfo: [NSLocalizedDescriptionKey: "markCursors step failed: \(msg)"])
+            }
+
+            // 2. Delete cold eligible dedupe_state rows
+            let deleteSQL = "DELETE FROM dedupe_state WHERE \(eligibleWhereClause)"
+            var delStmt: OpaquePointer?
+            let delPrep = sqlite3_prepare_v2(db, deleteSQL, -1, &delStmt, nil)
+            guard delPrep == SQLITE_OK, let ds = delStmt else {
+                if let delStmt { sqlite3_finalize(delStmt) }
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "RollupStore", code: Int(delPrep), userInfo: [NSLocalizedDescriptionKey: "deleteColdDedupe prepare failed: \(msg)"])
+            }
+            defer { sqlite3_finalize(ds) }
+            sqlite3_bind_text(ds, 1, lastPrunedDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            sqlite3_bind_int64(ds, 2, safeCutoffMtimeNs)
+            sqlite3_bind_text(ds, 3, cutoffDayStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+            let delStep = sqlite3_step(ds)
+            guard delStep == SQLITE_DONE else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "RollupStore", code: Int(delStep), userInfo: [NSLocalizedDescriptionKey: "deleteColdDedupe step failed: \(msg)"])
+            }
+            totalDeleted += Int(sqlite3_changes(db))
+
+            // 3. Secondary bounded hard-cap safety net: if table still exceeds maxRetainedRows, prune oldest cold days (> 7d old)
+            let capLimit = max(1_000, maxRetainedRows)
+            let remaining = dedupeRowCount()
+            if remaining > capLimit,
+               let recentGuardDate = cal.date(byAdding: .day, value: -7, to: todayStart),
+               let lastCapPrunedDate = cal.date(byAdding: .day, value: -1, to: recentGuardDate) {
+                let recentGuardStr = Self.formatDayKey(recentGuardDate, calendar: cal)
+                let lastCapPrunedStr = Self.formatDayKey(lastCapPrunedDate, calendar: cal)
+                let recentGuardSec = Int64(recentGuardDate.timeIntervalSince1970)
+                let (rgMtimeNs, rgOverflow) = recentGuardSec.multipliedReportingOverflow(by: 1_000_000_000)
+                let safeRecentGuardMtimeNs = rgOverflow ? Int64.max : rgMtimeNs
+                let excess = remaining - capLimit
+
+                // Find the day watermark covering `excess` oldest rows matching the full cold-eligibility predicate
+                let watermarkSQL = """
+                SELECT MAX(day) FROM (
+                    SELECT day FROM dedupe_state
+                    WHERE \(eligibleWhereClause)
+                    ORDER BY day ASC
+                    LIMIT ?
+                )
+                """
+                var wmStmt: OpaquePointer?
+                let wmPrep = sqlite3_prepare_v2(db, watermarkSQL, -1, &wmStmt, nil)
+                guard wmPrep == SQLITE_OK, let ws = wmStmt else {
+                    if let wmStmt { sqlite3_finalize(wmStmt) }
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    throw NSError(domain: "RollupStore", code: Int(wmPrep), userInfo: [NSLocalizedDescriptionKey: "watermark prepare failed: \(msg)"])
+                }
+                var capThroughDay: String?
+                do {
+                    defer { sqlite3_finalize(ws) }
+                    sqlite3_bind_text(ws, 1, lastCapPrunedStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                    sqlite3_bind_int64(ws, 2, safeRecentGuardMtimeNs)
+                    sqlite3_bind_text(ws, 3, recentGuardStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                    sqlite3_bind_int64(ws, 4, Int64(excess))
+                    let wmStep = sqlite3_step(ws)
+                    if wmStep == SQLITE_ROW {
+                        if let c = sqlite3_column_text(ws, 0) {
+                            let s = String(cString: c)
+                            if !s.isEmpty { capThroughDay = s }
+                        }
+                    } else if wmStep != SQLITE_DONE {
+                        let msg = String(cString: sqlite3_errmsg(db))
+                        throw NSError(domain: "RollupStore", code: Int(wmStep), userInfo: [NSLocalizedDescriptionKey: "watermark step failed: \(msg)"])
+                    }
+                }
+
+                if let capDay = capThroughDay {
+                    let capMarkSQL = """
+                    UPDATE file_cursors
+                    SET pruned_through_day = CASE WHEN pruned_through_day < ? THEN ? ELSE pruned_through_day END
+                    WHERE path IN (SELECT DISTINCT cursor_path FROM dedupe_state WHERE \(eligibleWhereClause))
+                    """
+                    var cmStmt: OpaquePointer?
+                    let cmPrep = sqlite3_prepare_v2(db, capMarkSQL, -1, &cmStmt, nil)
+                    guard cmPrep == SQLITE_OK, let cms = cmStmt else {
+                        if let cmStmt { sqlite3_finalize(cmStmt) }
+                        let msg = String(cString: sqlite3_errmsg(db))
+                        throw NSError(domain: "RollupStore", code: Int(cmPrep), userInfo: [NSLocalizedDescriptionKey: "capMark prepare failed: \(msg)"])
+                    }
+                    do {
+                        defer { sqlite3_finalize(cms) }
+                        sqlite3_bind_text(cms, 1, capDay, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        sqlite3_bind_text(cms, 2, capDay, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        sqlite3_bind_text(cms, 3, capDay, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        sqlite3_bind_int64(cms, 4, safeRecentGuardMtimeNs)
+                        sqlite3_bind_text(cms, 5, recentGuardStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        let cmStep = sqlite3_step(cms)
+                        guard cmStep == SQLITE_DONE else {
+                            let msg = String(cString: sqlite3_errmsg(db))
+                            throw NSError(domain: "RollupStore", code: Int(cmStep), userInfo: [NSLocalizedDescriptionKey: "capMark step failed: \(msg)"])
+                        }
+                    }
+
+                    let capDelSQL = "DELETE FROM dedupe_state WHERE \(eligibleWhereClause)"
+                    var cdStmt: OpaquePointer?
+                    let cdPrep = sqlite3_prepare_v2(db, capDelSQL, -1, &cdStmt, nil)
+                    guard cdPrep == SQLITE_OK, let cds = cdStmt else {
+                        if let cdStmt { sqlite3_finalize(cdStmt) }
+                        let msg = String(cString: sqlite3_errmsg(db))
+                        throw NSError(domain: "RollupStore", code: Int(cdPrep), userInfo: [NSLocalizedDescriptionKey: "capDel prepare failed: \(msg)"])
+                    }
+                    do {
+                        defer { sqlite3_finalize(cds) }
+                        sqlite3_bind_text(cds, 1, capDay, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        sqlite3_bind_int64(cds, 2, safeRecentGuardMtimeNs)
+                        sqlite3_bind_text(cds, 3, recentGuardStr, -1, SQLITE_TRANSIENT_DESTRUCTOR)
+                        let cdStep = sqlite3_step(cds)
+                        guard cdStep == SQLITE_DONE else {
+                            let msg = String(cString: sqlite3_errmsg(db))
+                            throw NSError(domain: "RollupStore", code: Int(cdStep), userInfo: [NSLocalizedDescriptionKey: "capDel step failed: \(msg)"])
+                        }
+                        totalDeleted += Int(sqlite3_changes(db))
+                    }
+                }
+            }
+
+            try exec("COMMIT;")
+            return totalDeleted
         } catch {
             try? exec("ROLLBACK;")
             throw error

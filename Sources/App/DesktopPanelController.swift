@@ -144,7 +144,8 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.ensurePanelOnScreen()
+                guard let self, self.panel.isVisible else { return }
+                self.ensurePanelOnScreen()
             }
         }
     }
@@ -159,8 +160,18 @@ public final class DesktopPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    public var isVisible: Bool {
+        panel.isVisible
+    }
+
     public func show() {
+        ensurePanelOnScreen()
         panel.orderFrontRegardless()
+    }
+
+    public func hide() {
+        flushFrameSave()
+        panel.orderOut(nil)
     }
 
     public func applyWindowLevel(floatOnTop: Bool) {

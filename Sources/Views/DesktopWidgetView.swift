@@ -944,6 +944,10 @@ public struct DesktopWidgetView: View {
         Toggle("Float on Top", isOn: $state.floatOnTop)
         Toggle("Lock Position & Size", isOn: $state.widgetLockPosition)
         Toggle("Sound Effects", isOn: $state.soundEffectsEnabled)
+        Button("Hide Desktop Widget") {
+            SoundEngine.shared.play(.click)
+            state.showDesktopWidget = false
+        }
         Menu("Appearance") {
             ForEach(AppearanceOverride.allCases) { mode in
                 Button {

@@ -1,4 +1,6 @@
+import CoreFoundation
 import Foundation
+import os
 
 public struct ModelPricing: Sendable, Hashable {
     public let canonicalName: String
@@ -44,7 +46,212 @@ public struct ModelPricing: Sendable, Hashable {
     }
 }
 
+public struct ModelPricingOverride: Sendable, Equatable, Hashable {
+    public let rawPattern: String
+    public let normalizedPattern: String
+    public let inputPerMillion: Double
+    public let outputPerMillion: Double
+    public let cacheReadPerMillion: Double
+    public let cacheCreatePerMillion: Double
+    public let isEstimated: Bool
+    public let exactMatchOnly: Bool
+
+    public var hasWildcard: Bool {
+        rawPattern.contains("*") || normalizedPattern.contains("*")
+    }
+
+    internal var literalLength: Int {
+        normalizedPattern.utf8.reduce(0) { $0 + ($1 == UInt8(ascii: "*") ? 0 : 1) }
+    }
+
+    public init(
+        rawPattern: String,
+        normalizedPattern: String,
+        inputPerMillion: Double,
+        outputPerMillion: Double,
+        cacheReadPerMillion: Double,
+        cacheCreatePerMillion: Double,
+        isEstimated: Bool = false,
+        exactMatchOnly: Bool = false
+    ) {
+        self.rawPattern = rawPattern
+        self.normalizedPattern = normalizedPattern
+        self.inputPerMillion = inputPerMillion
+        self.outputPerMillion = outputPerMillion
+        self.cacheReadPerMillion = cacheReadPerMillion
+        self.cacheCreatePerMillion = cacheCreatePerMillion
+        self.isEstimated = isEstimated
+        self.exactMatchOnly = exactMatchOnly
+    }
+}
+
 public enum PricingCatalog {
+    public static let catalogVersion: Int = 1
+    private static let maxOverridesFileBytes: Int64 = 1_048_576
+
+    private struct OverrideState: Sendable {
+        var rules: [ModelPricingOverride] = []
+        var overridesHashHex: String? = nil
+    }
+
+    private static let overrideStateLock = OSAllocatedUnfairLock<OverrideState>(initialState: OverrideState())
+
+    /// Deterministic fingerprint of all built-in catalog tiers & rates.
+    /// Changing any built-in rate or `catalogVersion` automatically alters this fingerprint so `RollupStore` re-indexes cleanly.
+    public static let builtInCatalogFingerprint: String = computeBuiltInFingerprint()
+
+    /// Active pricing fingerprint combining built-in catalog rates + any loaded `pricing_overrides.json` rules.
+    public static var currentFingerprint: String {
+        let ovHex = overrideStateLock.withLock { $0.overridesHashHex }
+        if let ovHex {
+            return "\(builtInCatalogFingerprint)+ov-\(ovHex)"
+        }
+        return builtInCatalogFingerprint
+    }
+
+    public static var activeOverrides: [ModelPricingOverride] {
+        overrideStateLock.withLock { $0.rules }
+    }
+
+    public static var activeOverrideCount: Int {
+        overrideStateLock.withLock { $0.rules.count }
+    }
+
+    public static func defaultOverridesURL(home: URL = RealHomeResolver.homeDirectory) -> URL {
+        home
+            .appendingPathComponent("Library/Application Support/Milkit", isDirectory: true)
+            .appendingPathComponent("pricing_overrides.json")
+    }
+
+    /// Resets any loaded custom overrides back to the built-in offline catalog.
+    public static func resetOverrides() {
+        overrideStateLock.withLock { state in
+            state.rules = []
+            state.overridesHashHex = nil
+        }
+    }
+
+    /// Loads offline custom model pricing overrides from `pricing_overrides.json` (read-only, regular file <= 1 MB).
+    /// If `url` is nil or absent on disk, resets overrides to empty and returns `0`.
+    @discardableResult
+    public static func reloadOverrides(from url: URL?) -> Int {
+        guard let url else {
+            resetOverrides()
+            return 0
+        }
+        let path = url.path
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            resetOverrides()
+            return 0
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              Int64(st.st_size) <= maxOverridesFileBytes,
+              let data = try? Data(contentsOf: url),
+              data.count <= Int(maxOverridesFileBytes),
+              let parsed = parseOverridesData(data) else {
+            // If file exists as invalid/corrupt JSON or non-regular file, preserve clean state (empty overrides) without crashing.
+            resetOverrides()
+            return 0
+        }
+
+        applyParsedOverrides(parsed)
+        return parsed.count
+    }
+
+    internal static func parseOverridesData(_ data: Data) -> [ModelPricingOverride]? {
+        guard let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let modelsDict: [String: Any]
+        if let nested = rootObj["models"] as? [String: Any] {
+            modelsDict = nested
+        } else {
+            modelsDict = rootObj
+        }
+
+        func strictFiniteRate(_ any: Any?) -> Double? {
+            guard let num = any as? NSNumber else { return nil }
+            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            let d = num.doubleValue
+            guard d.isFinite, d >= 0.0, d <= 100_000.0 else { return nil }
+            return d
+        }
+
+        func strictBool(_ any: Any?) -> Bool? {
+            guard let num = any as? NSNumber else { return nil }
+            guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+            return num.boolValue
+        }
+
+        var rules: [ModelPricingOverride] = []
+        for (rawKey, rawEntry) in modelsDict {
+            let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmedKey.isEmpty,
+                  let dict = rawEntry as? [String: Any] else { continue }
+            guard let inRate = strictFiniteRate(dict["inputPerMillion"] ?? dict["input"]),
+                  let outRate = strictFiniteRate(dict["outputPerMillion"] ?? dict["output"]) else {
+                continue
+            }
+            let crRate = strictFiniteRate(dict["cacheReadPerMillion"] ?? dict["cacheRead"]) ?? 0.0
+            let ccRate = strictFiniteRate(dict["cacheCreatePerMillion"] ?? dict["cacheCreate"]) ?? inRate
+            let isEst = strictBool(dict["isEstimated"] ?? dict["estimated"]) ?? false
+            let exactOnly = strictBool(dict["exactMatchOnly"] ?? dict["exact"]) ?? false
+            let normKey = normalizeModelName(trimmedKey)
+            guard !normKey.isEmpty, normKey != "unknown" else { continue }
+
+            rules.append(ModelPricingOverride(
+                rawPattern: trimmedKey,
+                normalizedPattern: normKey,
+                inputPerMillion: inRate,
+                outputPerMillion: outRate,
+                cacheReadPerMillion: crRate,
+                cacheCreatePerMillion: ccRate,
+                isEstimated: isEst,
+                exactMatchOnly: exactOnly
+            ))
+        }
+
+        rules.sort { a, b in
+            if a.literalLength != b.literalLength {
+                return a.literalLength > b.literalLength
+            }
+            if a.normalizedPattern.count != b.normalizedPattern.count {
+                return a.normalizedPattern.count > b.normalizedPattern.count
+            }
+            if a.rawPattern != b.rawPattern {
+                return a.rawPattern < b.rawPattern
+            }
+            return a.exactMatchOnly && !b.exactMatchOnly
+        }
+        return rules
+    }
+
+    internal static func applyParsedOverrides(_ rules: [ModelPricingOverride]) {
+        let ovHex: String?
+        if rules.isEmpty {
+            ovHex = nil
+        } else {
+            var h: UInt64 = 14_695_981_039_346_656_037
+            for rule in rules {
+                fnvMixString(&h, rule.rawPattern)
+                fnvMixString(&h, rule.normalizedPattern)
+                fnvMixUInt64(&h, rule.inputPerMillion.bitPattern)
+                fnvMixUInt64(&h, rule.outputPerMillion.bitPattern)
+                fnvMixUInt64(&h, rule.cacheReadPerMillion.bitPattern)
+                fnvMixUInt64(&h, rule.cacheCreatePerMillion.bitPattern)
+                fnvMixUInt64(&h, rule.isEstimated ? 1 : 0)
+                fnvMixUInt64(&h, rule.exactMatchOnly ? 1 : 0)
+            }
+            ovHex = String(format: "%016llx", h)
+        }
+        overrideStateLock.withLock { state in
+            state.rules = rules
+            state.overridesHashHex = ovHex
+        }
+    }
+
     /// Normalize Antigravity/Claude/Codex model variants to clean display + pricing names.
     public static func normalizeModelName(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,6 +318,58 @@ public enum PricingCatalog {
                 isEstimated: false
             )
         }
+
+        let overrides = overrideStateLock.withLock { $0.rules }
+        if !overrides.isEmpty {
+            let lowerRaw = trimmedRaw.lowercased()
+            // 1. Exact non-wildcard match takes highest precedence
+            if let exact = overrides.first(where: {
+                !$0.hasWildcard && ($0.normalizedPattern == m || $0.rawPattern == lowerRaw)
+            }) {
+                return ModelPricing(
+                    canonicalName: m,
+                    inputPerMillion: exact.inputPerMillion,
+                    outputPerMillion: exact.outputPerMillion,
+                    cacheReadPerMillion: exact.cacheReadPerMillion,
+                    cacheCreatePerMillion: exact.cacheCreatePerMillion,
+                    isEstimated: exact.isEstimated
+                )
+            }
+            // 2. Glob `*` wildcard match (prefix / suffix / infix / catch-all, ordered by literal specificity)
+            if let wildcard = overrides.first(where: {
+                $0.hasWildcard && (
+                    wildcardMatches(pattern: $0.normalizedPattern, candidate: m)
+                    || wildcardMatches(pattern: $0.rawPattern, candidate: lowerRaw)
+                )
+            }) {
+                return ModelPricing(
+                    canonicalName: m,
+                    inputPerMillion: wildcard.inputPerMillion,
+                    outputPerMillion: wildcard.outputPerMillion,
+                    cacheReadPerMillion: wildcard.cacheReadPerMillion,
+                    cacheCreatePerMillion: wildcard.cacheCreatePerMillion,
+                    isEstimated: wildcard.isEstimated
+                )
+            }
+            // 3. Non-wildcard substring match (when exactMatchOnly is false, longest pattern first)
+            if let substringMatch = overrides.first(where: {
+                !$0.hasWildcard && !$0.exactMatchOnly && m.contains($0.normalizedPattern)
+            }) {
+                return ModelPricing(
+                    canonicalName: m,
+                    inputPerMillion: substringMatch.inputPerMillion,
+                    outputPerMillion: substringMatch.outputPerMillion,
+                    cacheReadPerMillion: substringMatch.cacheReadPerMillion,
+                    cacheCreatePerMillion: substringMatch.cacheCreatePerMillion,
+                    isEstimated: substringMatch.isEstimated
+                )
+            }
+        }
+
+        return builtInPricing(forNormalized: m)
+    }
+
+    internal static func builtInPricing(forNormalized m: String) -> ModelPricing {
 
         // Anthropic Claude family (public API list prices per 1M tokens)
         if m.contains("claude-opus-5")
@@ -425,6 +684,38 @@ public enum PricingCatalog {
         "model-\(value)"
     }
 
+    /// Linear-time two-pointer `*` glob matcher over UTF-8 bytes (zero regex compilation or backtracking blowup).
+    internal static func wildcardMatches(pattern: String, candidate: String) -> Bool {
+        let pBytes = Array(pattern.utf8)
+        let cBytes = Array(candidate.utf8)
+        let star = UInt8(ascii: "*")
+        var pIdx = 0
+        var cIdx = 0
+        var starIdx: Int? = nil
+        var matchIdx = 0
+
+        while cIdx < cBytes.count {
+            if pIdx < pBytes.count && pBytes[pIdx] == cBytes[cIdx] {
+                pIdx += 1
+                cIdx += 1
+            } else if pIdx < pBytes.count && pBytes[pIdx] == star {
+                starIdx = pIdx
+                matchIdx = cIdx
+                pIdx += 1
+            } else if let sIdx = starIdx {
+                pIdx = sIdx + 1
+                matchIdx += 1
+                cIdx = matchIdx
+            } else {
+                return false
+            }
+        }
+        while pIdx < pBytes.count && pBytes[pIdx] == star {
+            pIdx += 1
+        }
+        return pIdx == pBytes.count
+    }
+
     private static func matchesModelToken(_ model: String, token: String) -> Bool {
         var searchStart = model.startIndex
         while let range = model.range(of: token, range: searchStart..<model.endIndex) {
@@ -448,5 +739,75 @@ public enum PricingCatalog {
             searchStart = range.upperBound
         }
         return false
+    }
+
+    @inline(__always)
+    private static func fnvMixUInt64(_ hash: inout UInt64, _ value: UInt64) {
+        var v = value
+        for _ in 0..<8 {
+            hash ^= (v & 0xFF)
+            hash &*= 1_099_511_628_211
+            v >>= 8
+        }
+    }
+
+    @inline(__always)
+    private static func fnvMixString(_ hash: inout UInt64, _ str: String) {
+        for b in str.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1_099_511_628_211
+        }
+        hash ^= 0xFF
+        hash &*= 1_099_511_628_211
+    }
+
+    private static func computeBuiltInFingerprint() -> String {
+        let probes = [
+            "claude-opus-5",
+            "claude-opus-4-7",
+            "claude-opus-4",
+            "claude-sonnet-4-5",
+            "claude-3-5-haiku",
+            "claude-haiku-5",
+            "claude-3-haiku",
+            "gemini-4-flash",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash",
+            "gemini-3-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gpt-5-nano",
+            "gpt-5-mini",
+            "gpt-5-pro",
+            "gpt-5.2",
+            "gpt-5.4",
+            "gpt-5-codex",
+            "o3-pro",
+            "o4-mini",
+            "o3-mini",
+            "o3",
+            "gpt-4.1-nano",
+            "gpt-4.1-mini",
+            "gpt-4.1",
+            "gpt-4o-mini",
+            "gpt-4o",
+            "claude-future-fallback",
+            "generic-future-fallback"
+        ]
+        var h: UInt64 = 14_695_981_039_346_656_037
+        fnvMixUInt64(&h, UInt64(catalogVersion))
+        for slug in probes {
+            let norm = normalizeModelName(slug)
+            let p = builtInPricing(forNormalized: norm)
+            fnvMixString(&h, norm)
+            fnvMixUInt64(&h, p.inputPerMillion.bitPattern)
+            fnvMixUInt64(&h, p.outputPerMillion.bitPattern)
+            fnvMixUInt64(&h, p.cacheReadPerMillion.bitPattern)
+            fnvMixUInt64(&h, p.cacheCreatePerMillion.bitPattern)
+            fnvMixUInt64(&h, p.isEstimated ? 1 : 0)
+        }
+        return String(format: "v%d-%016llx", catalogVersion, h)
     }
 }
